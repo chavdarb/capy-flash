@@ -147,11 +147,15 @@ vision/patch_embedding                       [1024,1200]  no bias
 vision/position_embedding                    [1024, 1024] (32² rows)
 vision/class_embedding                       [1024]
 vision/cls_position_embedding                [1024]
+vision/pre_norm_{weight,bias}                (checkpoint backbone.ln_pre = modeling pre_layernorm:
+                                              the input norm after embeddings, before the blocks;
+                                              pinned against the M0 stage goldens)
 vision/layers/<i>/norm1_{weight,bias}  norm2_{weight,bias}
 vision/layers/<i>/attention/{query,key,value,output}{,_bias}   fused at load → qkv [3072,1024]
 vision/layers/<i>/layerscale_1, layerscale_2                    [1024] γ
-vision/layers/<i>/mlp/{fc1,fc2}                                 no bias
-vision/merger/{fc1,fc2}                        4096→4096, 4096→2304; no bias
+vision/layers/<i>/mlp/{fc1,fc2}{,_bias}                         biases exist (M1 finding)
+vision/merger/{fc1,fc2}                        4096→4096, 4096→2304; no bias (checkpoint
+                                              proj_in/proj_out; projector_bias=false enforced)
 ```
 Fusion into `VisionLayerParameters { Tensor qkv, qkv_bias, out, out_bias, norm1_w/b, norm2_w/b,
 ls1, ls2, fc1, fc2; }` and a `VisionParameters` root follows the qwen
@@ -177,16 +181,16 @@ class VisionEncoder {             // owns nothing persistent; workspace passed i
 ```
 Stage order (all device): H2D patches → `ops::linear` patchify (no bias) → `ops::vision_pos_embed_add`
 (4 host taps) → prepend CLS row (`class_embedding + cls_position_embedding`, one add, at column 0
-of `[1024, 1+P_sub]`) → 23 × { `layer_norm` → `linear` qkv + `add_bias` → view 3 planes →
+of `[1024, 1+P_sub]`) → `layer_norm` pre-block (`vision/pre_norm`, the modeling `pre_layernorm`;
+position pinned by the M0 goldens) → 23 × { `layer_norm` → `linear` qkv + `add_bias` → view 3 planes →
 `ops::rope` (axial-2D D64; CLS row identity) → `ops::packed_softmax_attention` (segment = 1+P_sub,
 non-causal) → `linear` out + `add_bias` → **`ops::scaled_residual_add`(x, ls1, attn)** →
-`layer_norm` → `linear` fc1 → `gelu(Exact)` → `linear` fc2 →
+`layer_norm` → `linear` fc1 → `add_bias` → `gelu(Exact)` → `linear` fc2 → `add_bias` →
 **`ops::scaled_residual_add`(x, ls2, mlp)** } → drop CLS column → zero-copy view
 `[4096, h·w]` (valid by tile-major packing, 03 §5) → `linear` merger fc1 → `gelu(Exact)` →
-`linear` fc2 → merged_out. `layer_norm` eps = `layer_norm_eps` (1e-5). The last block's pre-LN of
-the next layer follows the oracle's residual convention (`ln_pre` equivalent: HF applies `ln_1`
-per layer; no trailing LN — check `Inkling2VisionModel.forward` for a post-layers norm and mirror
-it exactly; pinned by the stage goldens).
+`linear` fc2 → merged_out. `layer_norm` eps = `layer_norm_eps` (1e-5). There is **no** post-layers
+norm (verified in transformers 5.27.1 `Inkling2VisionModel`: embeddings → pre_layernorm → layers →
+merger); stage goldens pin everything else.
 
 ### 2.4 Control tables (`program/vision_control.h`)
 ```cpp
