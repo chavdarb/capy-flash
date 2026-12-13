@@ -33,8 +33,9 @@ strategy). Every step below ends in a committed, named test; no step ships on an
                merger: zero-copy [4096, tiles] view → Linear 4096→4096 → GELU → Linear 4096→2304
            → merged [2304, merged_count] into the workspace handoff; TP2 peer memcpy (pattern)
        └─ text forward                                     EXTEND: execution/forward/visit.h
-           embed(ids, x): ops::embedding → ops::scatter(merged, indices, x) → rmsnorm(embedding_norm)
-           (exact splice order vs the upstream loop model is Step M6-Q; the golden test pins it)
+           embed(ids, x): ops::embedding → rmsnorm(embedding_norm) → ops::scatter(merged, indices, x)
+           (RESOLVED from upstream: norm runs inside the embedding and the visual scatter happens
+            AFTER it — image embeds bypass embedding_norm; M0 goldens pin it, README answer (a))
 ```
 
 ### Decisions (each is Issue question ↔ resolution; maintainer may override)
@@ -92,7 +93,7 @@ src/models/inkling2/
   load/vision.cpp                        NEW    component binding (names §2.2)
   execution/vision.{h,cpp}               NEW    VisionEncoder + VisionWorkspaceLayout
   execution/vision_parameters.{h,cpp}    NEW    device parameter pack (fused qkv, joined bias)
-  execution/forward/visit.h              EDIT   embed(): optional visual scatter before embedding-norm
+  execution/forward/visit.h              EDIT   embed(): optional visual scatter after embedding-norm
   execution/forward.h / text ctx         EDIT   carry per-chunk {embeddings, indices} into embed()
   program/vision_control.{h,cpp}         NEW    plan_vision_control / build_vision_control
   program/vision_prefill.h               NEW    VisionPrefillPlan / VisionUseSpan / session
@@ -251,11 +252,21 @@ ops/host-math; decide with the maintainer).
 
 ## 4. Risks / open items to resolve during implementation
 
-1. **Splice position** (M6-Q): embedding→scatter→norm vs norm→scatter — pinned from
-   `modeling_inkling2_loop.py` `Inkling2LoopModel`; the splice test is built to fail on the wrong
-   choice.
-2. **Post-layers norm / ln_pre placement** in the tower (M6 stage goldens pin it).
-3. **Resize policy** exactly from `image_processing_inkling2.py` (M5 goldens pin it).
+1. **Splice position** (M6-Q) — RESOLVED by M0: upstream order is embed → **norm → scatter**.
+   `Inkling2VisionModel`-side text path: `Inkling2LoopModel.forward` embeds at
+   `modeling_inkling2_loop.py:1791` and `masked_scatter`s image embeds at `:1804`; `embed_norm` RMSNorm
+   runs inside `Inkling2LoopNormedEmbedding::forward` (`:1346–1352`), so visual vectors **bypass** the
+   embedding norm. (§0 diagram and the `visit.h` line updated accordingly; splice test pins this order.)
+2. **Post-layers norm / ln_pre placement** — RESOLVED by M0: `pre_layernorm` only, applied after the
+   embeddings including CLS (`modeling_inkling2.py:1689`); no `ln_post`/post-layers norm exists; the
+   final state goes straight to the merger (`:1702–1703`). LayerScale is a double-rounded BF16 chain
+   (`:1301`, `:1305`) — pinned by `*_layer00_bf16`/`*_layer22_bf16` goldens (`tools/inkling2_vision/README.md` (b)).
+3. **Resize policy** — RESOLVED by M0: no resize at all; `size={40,40}` is the tile size; ceil-grid pad
+   to `ceil(h/40)·40 × ceil(w/40)·40` with fill `-1.0` on the 0–255 scale (FP32 `-1.0078431`, BF16
+   `-1.0078125`), fused one-round normalization `(v-127.5)/127.5`
+   (`image_processing_inkling2.py:87–91`, `image_processing_backends.py:329`). `norm_table.npz` proves
+   the fused form is FP32-bit-exact for all 257 inputs and that the `2/255`-multiply form flips BF16 at
+   level 127 (README §"Normalization bit-exactness").
 4. **Packed-attention D64 kernel**: if the D=72 specialization doesn't generalize cheaply, the
    fallback is a capy kernel following TensorFold's `vision_kernel<64,8>` strategy (03 §4) — same
    test either way.
