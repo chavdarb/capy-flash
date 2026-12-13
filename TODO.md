@@ -1,6 +1,14 @@
 # TODO — Inkling 2 Mini Vision support
 
 Working plan for the active effort described in [`inkling2-vision-issue.md`](inkling2-vision-issue.md)
+
+> **Execution order (Dec 2026, this machine):** the resident `ninfer-serve` pins ~63 GB host
+> RAM and both cards, so per the maintainer's decision all GPU *execution* (M4 op suites, M6
+> encoder parity, M7/M8 integration and serving behavior, M10 gates) and the heavy synthetic
+> checkpoint generation run in a final window after serve is free. CPU-verifiable work proceeds
+> first: M0 goldens, M1 converter unit tests, M2 config, M3 host tables, M5 processor, M8 schema
+> tests, M9 docs — GPU-dependent code may be written earlier but stays *unqualified* until the
+> window. No step is reported as verified on unexecuted GPU evidence.
 (the Issue draft: scope, checkpoint evidence, ownership model, verification plan, maintainer scope
 questions). The detailed architecture, code structure, APIs and test-gated steps are in
 [`inkling2-vision-plan.md`](inkling2-vision-plan.md); the evaluated reference baselines are in
