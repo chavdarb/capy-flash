@@ -145,9 +145,6 @@ def _tower(vision):
         tensors[sp + "mlp.c_proj.bias"] = _words(f"c_proj_bias_{layer}", h)
     tensors["model.visual.proj_in.weight"] = _words("proj_in", width, h * merge * merge)
     tensors["model.visual.proj_out.weight"] = _words("proj_out", vision["text_hidden_size"], width)
-    if vision["projector_bias"]:
-        tensors["model.visual.proj_in.bias"] = _words("proj_in_bias", width)
-        tensors["model.visual.proj_out.bias"] = _words("proj_out_bias", vision["text_hidden_size"])
     return tensors
 
 
@@ -183,11 +180,6 @@ def _mapping(vision):
         ("vision/merger/fc1", "model.visual.proj_in.weight"),
         ("vision/merger/fc2", "model.visual.proj_out.weight"),
     ]
-    if vision["projector_bias"]:
-        pairs += [
-            ("vision/merger/fc1_bias", "model.visual.proj_in.bias"),
-            ("vision/merger/fc2_bias", "model.visual.proj_out.bias"),
-        ]
     return pairs
 
 
@@ -237,7 +229,6 @@ def test_vision_shapes_follow_the_tower_config(tmp_path):
 
 def test_conversion_writes_the_stored_words_without_fusion(tmp_path):
     config = _config()
-    config["vision_config"]["projector_bias"] = True
     source_dir = tmp_path / "source"
     with _checkpoint(source_dir, config, {**_text_tensors(), **_tower(config["vision_config"])}) as source:
         model = build_model(source, components=("text", "vision"))
@@ -274,6 +265,7 @@ def test_vision_config_and_processor_resource_are_component_members(tmp_path):
         vision = directory.components["vision"]
         assert vision["target"] == "text"
         assert vision["config"] == {"model_type": "inkling2_vision", **VISION}
+        assert type(vision["config"]["mlp_ratio"]) is int  # the engine reads an integer member
         assert vision["resources"] == {"processor_config.json": "resource/vision/processor_config.json"}
         assert json.loads(artifact.read_object("resource/vision/processor_config.json")) == PROCESSOR
         assert all(value.startswith("resource/text/") for value in directory.components["text"]["resources"].values())
@@ -322,20 +314,18 @@ def test_vision_names_the_checkpoint_that_does_not_have_it(tmp_path):
                 build_model(source, components=("text", "vision"))
 
 
-def test_biased_projector_is_stored_exactly_when_the_config_promises_it(tmp_path):
-    config = _config()
-    config["vision_config"]["projector_bias"] = True
-    biased = _tower(config["vision_config"])
-    model = _tower_model(tmp_path, "biased", config)
-    assert {"vision/merger/fc1_bias", "vision/merger/fc2_bias"} <= set(model.parameters)
-    assert _bytes(model.parameters["vision/merger/fc2_bias"].source.values()) == _bytes(
-        biased["model.visual.proj_out.bias"]
-    )
-    with _checkpoint(tmp_path / "promised", config, {**_text_tensors(), **_tower(VISION)}) as source:
-        with pytest.raises(ValueError, match="projector_bias is true"):
+def test_biased_projector_is_refused(tmp_path):
+    promised = _config()
+    promised["vision_config"]["projector_bias"] = True
+    with _checkpoint(
+        tmp_path / "promised", promised, {**_text_tensors(), **_tower(promised["vision_config"])}
+    ) as source:
+        with pytest.raises(ValueError, match="bias-free projector"):
             build_model(source, components=("text", "vision"))
-    with _checkpoint(tmp_path / "unexpected", _config(), {**_text_tensors(), **biased}) as source:
-        with pytest.raises(ValueError, match="biases only when"):
+    unexpected = {**_text_tensors(), **_tower(VISION)}
+    unexpected["model.visual.proj_in.bias"] = _words("proj_in_bias", VISION["projection_hidden_dim"])
+    with _checkpoint(tmp_path / "unexpected", _config(), unexpected) as source:
+        with pytest.raises(ValueError, match="bias-free projector"):
             build_model(source, components=("text", "vision"))
 
 
@@ -345,6 +335,7 @@ def test_biased_projector_is_stored_exactly_when_the_config_promises_it(tmp_path
         ({"model_type": "clip_vision"}, "model_type"),
         ({"text_hidden_size": H * 2}, "text_hidden_size"),
         ({"projector_bias": "yes"}, "projector_bias"),
+        ({"projector_bias": True}, "bias-free projector"),
         ({"posemb_grid_size": 0}, "posemb_grid_size"),
         ({"hidden_size": H + 1}, "multiple of the attention heads"),
         ({"mlp_ratio": 4.5}, "mlp_ratio"),

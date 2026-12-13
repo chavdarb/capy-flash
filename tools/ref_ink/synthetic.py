@@ -28,8 +28,8 @@ must equal, bit for bit, the generator's (BF16-rounded / dequantized) values; th
 A tiny image tower is written next to the text weights under the real checkpoint's original names
 (model.visual.*), all BF16: the embeddings (patch projection, the [grid^2, hidden] interpolation table, the class
 token and its position), the pre-LayerNorm, per layer two LayerNorms, the query/key/value/output projections with
-their biases, two layer scales and a biased MLP, and the two-matrix merger projector (model.visual.proj_in and
-proj_out, with biases only under --vision-projector-bias). The tower is built from the transformers
+their biases, two layer scales and a biased MLP, and the two-matrix bias-free merger projector
+(model.visual.proj_in and proj_out). The tower is built from the transformers
 Inkling2VisionModel class, so its names, shapes and dtype are the reference's; the directory is reloaded once more
 with Inkling2LoopForConditionalGeneration and every vision parameter must equal the generator's BF16-rounded value.
 """
@@ -94,7 +94,7 @@ def synth_config(source, a):
         num_attention_heads=a.vision_heads,
         posemb_grid_size=a.vision_posemb,
         projection_hidden_dim=a.vision_proj,
-        projector_bias=a.vision_projector_bias,
+        projector_bias=False,
         text_hidden_size=a.hidden,
     )
     cfg.pop("mtp_config", None)
@@ -479,11 +479,6 @@ def main():
     p.add_argument("--vision-heads", type=int, default=4)
     p.add_argument("--vision-posemb", type=int, default=8, help="image position interpolation grid, per side")
     p.add_argument("--vision-proj", type=int, default=512, help="image projector hidden width")
-    p.add_argument(
-        "--vision-projector-bias",
-        action="store_true",
-        help="give the projector its biases (the real checkpoint has none)",
-    )
     p.add_argument("--tokens", type=int, default=256, help="length of the test sequence written to tokens.txt")
     p.add_argument("--threads", type=int, default=8)
     for k, v in KNOBS.items():

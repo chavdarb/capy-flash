@@ -48,8 +48,9 @@ checkpoint names map as follows (``E`` is ``model.visual.backbone`` and ``A`` is
 - ``E.layers.N.A.{q,k,v,out}_proj.{weight,bias}`` to ``vision/layers/N/attention/``
   ``{query,key,value,output}{,_bias}``, and ``mlp.{c_fc,c_proj}.{weight,bias}`` to ``mlp/fc{1,2}``
   ``{,_bias}`` (the MLP has biases).
-- ``model.visual.{proj_in,proj_out}.weight`` to ``vision/merger/fc{1,2}``, with ``.bias`` stored as
-  ``fc{1,2}_bias`` exactly when ``projector_bias`` is true.
+- ``model.visual.{proj_in,proj_out}.weight`` to ``vision/merger/fc{1,2}``; ``projector_bias``
+  must be false and merger biases in the checkpoint are refused (only the bias-free projector
+  exists in a released checkpoint). ``mlp_ratio`` is validated integral and stored as an integer.
 - The image processor's ``processor_config.json`` is a resource of the component.
 """
 
@@ -167,6 +168,8 @@ def vision_config(source: dict, text: dict) -> dict:
         raise ValueError("vision.text_hidden_size: expected the Text component's hidden size")
     if type(raw.get("projector_bias")) is not bool:
         raise ValueError("vision.projector_bias: expected a boolean")
+    if raw["projector_bias"]:
+        raise ValueError("vision.projector_bias: only the bias-free projector is supported")
     for key in (
         "hidden_size",
         "num_hidden_layers",
@@ -188,6 +191,7 @@ def vision_config(source: dict, text: dict) -> dict:
         raise ValueError("vision.mlp_ratio: expected a positive integer")
     config = {"model_type": VISION_MODEL_TYPE}
     config.update({key: value for key, value in raw.items() if key != "model_type"})
+    config["mlp_ratio"] = int(ratio)  # integrality is proven above; the engine reads an integer
     return config
 
 
@@ -521,16 +525,8 @@ class _Builder:
         m, mp = "vision/merger/", VISION_SOURCE_PREFIX
         self.vision_bf16(m + "fc1", mp + "proj_in.weight", (width, h * merge * merge))
         self.vision_bf16(m + "fc2", mp + "proj_out.weight", (config["text_hidden_size"], width))
-        if config["projector_bias"]:
-            for role, source, shape in (
-                ("fc1_bias", mp + "proj_in.bias", (width,)),
-                ("fc2_bias", mp + "proj_out.bias", (config["text_hidden_size"],)),
-            ):
-                if not self.store.has(source):
-                    raise ValueError(f"vision: vision.projector_bias is true, but the checkpoint has no {source}")
-                self.vision_bf16(m + role, source, shape)
-        elif self.store.has(mp + "proj_in.bias") or self.store.has(mp + "proj_out.bias"):
-            raise ValueError("vision: the merger has biases only when vision.projector_bias is true")
+        if self.store.has(mp + "proj_in.bias") or self.store.has(mp + "proj_out.bias"):
+            raise ValueError("vision: only the bias-free projector is supported")
 
     def mtp(self, config, g, head):
         """The DSpark drafter (``self.store`` is ``mtp.safetensors``); ``head`` is the output head's source."""
