@@ -1,0 +1,87 @@
+# TODO — Inkling 2 Mini Vision support
+
+Working plan for the active effort described in [`inkling2-vision-issue.md`](inkling2-vision-issue.md)
+(the Issue draft: scope, checkpoint evidence, ownership model, verification plan, maintainer scope
+questions). The detailed architecture, code structure, APIs and test-gated steps are in
+[`inkling2-vision-plan.md`](inkling2-vision-plan.md); the evaluated reference baselines are in
+[`notes/vision-baselines/`](notes/vision-baselines/). Per `AGENTS.md` these are temporary plans for
+active work: keep them current, remove them when the work is completed or abandoned.
+
+Status: **exploration branch, no code yet.** The Issue is not filed; per `CONTRIBUTING.md` the
+direction and ownership model need maintainer confirmation before this becomes a PR.
+
+## Milestones
+
+- [x] **0. Reference capture.** Done — three evaluations under
+      [`notes/vision-baselines/`](notes/vision-baselines/) (vLLM / FreeToken / TensorFold, in order).
+      Combined authority: **transformers `models/inkling2`** governs all conflicts; **02-freetoken**
+      for exact numerics (one-rounded fused norm `RN32((v−127.5)/127.5)`, θ=10000 axial RoPE,
+      double-rounded LayerScale chain `bf16(res + bf16(γ·update))`, acceptance criterion
+      `rel(got) ≤ 1.25·rel(bf16 vs fp32)`); **01-vllm** for structure (per-image packing, TP-replicated
+      encoder, graph budgets); **03-tensorfold** for native CUDA kernel strategy (bf16-mma D=64
+      attention with cp.async + online softmax) and the host-side merge-block patch packing that makes
+      the 2×2 merger a contiguous zero-cost view. Oracle fixture: `gatilin/inkling-2-mini-vision-encoder`
+      (public, 422 BF16 tensors, `validation.json`). Do NOT copy TensorFold's three deviations:
+      multiplicative norm `v·RN32(2/255)−1` (misses v=127), single-rounded LayerScale, SFU
+      `__sincosf`/`ex2.approx` math.
+- [ ] **1. Conversion.** `tools/convert/inkling2_recipes.py`: `vision` component — BF16 verbatim
+      (Q8 decision open, Issue question 2), attention QKV stacking choice per the one-Linear-per-input
+      convention, processor configs stored with the artifact (`weight-conversion.md` pattern:
+      "Vision adds its image and video processor configs").
+      Verify: conversion + digests + loading on the synthetic route (milestone 2).
+- [ ] **2. Artifact + config.** `inkling2_vision` component model_type accepted
+      (`registered_vision` or the family's own resolution — check where the family validates
+      component names); `parse_config`
+      ([src/models/inkling2/config.cpp:221](src/models/inkling2/config.cpp)) reads `vision_config`
+      members (patch 20, merge 2, posemb grid 32, axial rope, projection 4096, text_hidden 2304);
+      extend the synthetic artifact tooling (`NINFER_TEST_INKLING2_SYNTH_ARTIFACT`).
+- [ ] **3. Tower math (the dominant cost).** New forward in `src/models/inkling2/` (family-separation
+      rule: no model code shared with `qwen3_5`): patchify Linear(1200→1024) on 40×40 merged tiles;
+      CLS = class_embedding + cls_position_embedding; bilinear posemb interpolation over the 32²
+      table; axial 2-D RoPE (shared H/W freqs); pre-LN blocks, attention with biases, bidirectional,
+      packed per image (cu_seqlens); LayerScale ls_1/ls_2; exact-GELU MLP; merger 2×2 merge →
+      proj_in → GELU → proj_out. Qualify every float Op against the naive oracle per
+      `docs/maintainer/op-development.md`; exact oracle for patchify/merge/interpolation indices.
+- [ ] **4. Loading + resources.** `load.cpp` / weights for the tower on one rank
+      (`vision_rank`, `--vision-device`); resources `vision_items` / `vision_patches`
+      ([src/runtime/contract/resources.h](src/runtime/contract/resources.h)); VRAM accounting at 1
+      and 16 lanes (Issue: context cost must be measured).
+- [ ] **5. Frontend + Program.** Image placeholder splicing: template renders
+      `<|content_image|><|unused_200054|><|end_message|>`, expand to per-image merged-token count,
+      splice tower embeddings into prefill (VisionPrefill-session pattern of `qwen3_5` as a *pattern
+      reference only*); `--max-vision-tokens` cap; CUDA Graph capture interaction.
+- [ ] **6. Serving + refusal removal.** Lift refusals in
+      [config.cpp:221](src/models/inkling2/config.cpp) and [instance.cpp:63](src/models/inkling2/instance.cpp);
+      OpenAI + Anthropic image parts on this model; interaction tests: `--spec mtp/dflash2/auto`,
+      prefix reuse at `--max-concurrency 1`, LoopCD; schema tests updated with the docs in the same
+      change.
+- [ ] **7. Docs + packaging.** README (drop the "text only: `--vision` is refused" sentence, model
+      row), `docs/serving.md`, `docs/capy-flash/serving.md`, launcher flag, `install.sh`
+      (`--components text,mtp,dflash2,vision`), the released artifact, model card; the scope table in
+      `docs/maintainer/inkling2-model.md` moves Vision from "Not supported" to Supported, refusal text
+      removed (no fallback branches left behind).
+- [ ] **8. Verification.** Tower parity vs upstream `Inkling2VisionModel` on real image shapes;
+      end-to-end greedy image answers vs upstream Transformers; text-only path **bit-identical**
+      (exact comparison + greedy gate `tools/tp2/gate.sh`); no-GPU tests registered in
+      `tests/cmake/TestLabels.cmake` (`cpu` label); measured vision prefill + context capacity.
+
+## Open questions (mirror of the Issue; decide before/while building)
+
+1. Product direction confirmed by the maintainer (file the Issue first!).
+2. Tower storage: BF16 verbatim vs Q8; tower in the released artifact vs separate/add-on.
+3. Video stays refused? `temporal_patch_size: 2` handling for single images.
+4. Exclusions: any of spec decode / prefix reuse / concurrency with images refused initially?
+5. In-tree reuse: **resolved by the in-tree map** — the whole architecture-neutral prefill spine
+   (`VisionPrefillPlan`/`VisionUseSpan`, per-item lazy encode + handoff + TP2 copy, `ops::scatter`
+   splice, `PrefillWork` accounting, `max_vision_tokens`/`vision_device` plumbing) lives inside
+   `src/models/qwen3_5/` with nothing model-level shared across families. Open: lift that spine to a
+   shared layer vs duplicate it into `src/models/inkling2/` (Issue question 6). Mechanism reuse that
+   does survive either way: bilinear 4-tap posemb gather (`ops::vision_pos_embed_add`, host weights,
+   same as upstream Inkling's `mode="bilinear"`), 2-D RoPE (new D=64 registration + axial freqs),
+   `packed_softmax_attention` (new D=64 / 1/√64 registration, segments become `1 + h·w` with CLS),
+   affine `layer_norm` (eps is a parameter), `gelu(Exact)`, `linear`+`add_bias`, merge-by-patch-order
+   + zero-copy `[4·hidden, V]` view into the adapter MLP. New math: a LayerScale op
+   (`x += ls ⊙ y`, none exists), CLS prepend/drop in the control, no-bias patch-Linear (1200→1024)
+   and adapter (4096→4096→2304), and Linear geometry registrations for all tower shapes at the
+   chosen stored qtype. Host-side patchify builder mirrors `frontend/processor.cpp` (patches are
+   built on the host; the tower patch-embed is a plain Linear).

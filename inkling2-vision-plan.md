@@ -1,0 +1,266 @@
+# Inkling 2 Mini Vision — implementation plan
+
+Design + step plan for [`inkling2-vision-issue.md`](inkling2-vision-issue.md). Working document for
+the `inkling2-vision` branch; per AGENTS.md it is temporary and is removed when the work lands or is
+abandoned. The coarse milestone list stays in [`TODO.md`](TODO.md); this file owns the architecture,
+code structure, APIs, and the per-step verification.
+
+Numerical authority: Transformers `models/inkling2` (`Inkling2VisionModel`) + `vision_utils`;
+pinned rounding chains and the acceptance criterion in
+[`notes/vision-baselines/`](notes/vision-baselines/) (02 = numerics, 01 = structure, 03 = kernel
+strategy). Every step below ends in a committed, named test; no step ships on an unverified claim.
+
+## 0. Architecture of the change
+
+```
+ request (OpenAI/Anthropic image part)
+   └─ serve ── media_acquire::acquire_bytes ──────────────────────────── (existing, model-agnostic)
+       └─ Engine::prepare(PromptInput)
+           └─ inkling2 frontend                          NEW: frontend/processor.{h,cpp}
+               decode (src/media) ── resize (mult 40) ── fused norm RN32((v−127.5)/127.5)
+               → host BF16 patches [P_sub, 1200], TILE-MAJOR, sub-patch order (00,01,10,11)
+               → merged_count = t·h·w placeholder run of <|unused_200054|> expands in prompt_layout
+       └─ Program admission                                NEW: program/vision_control.{h,cpp}
+           plan_vision_control (geometry) · build_vision_control (per-item tables:
+           posemb 4-taps, rope positions, scatter indices, segment_length = 1+h·w)
+       └─ prefill chunks                                   NEW: program/vision_prefill.h (session)
+           chunk capped at item boundaries · encode item once, lazily, on the encoder rank
+           └─ NEW: execution/vision.{h,cpp} VisionEncoder (device, tower-owned by the family)
+               patchify Linear(1200→1024) + posemb add + CLS prepend
+               23× pre-LN blocks: fused-QKV + bias, axial 2-D RoPE (D64), packed bidirectional
+               attention (per-image launch), out+bias, LayerScale ls_1; LN, fc1, exact-GELU, fc2,
+               LayerScale ls_2          (LayerScale = NEW op ops::scaled_residual_add)
+               merger: zero-copy [4096, tiles] view → Linear 4096→4096 → GELU → Linear 4096→2304
+           → merged [2304, merged_count] into the workspace handoff; TP2 peer memcpy (pattern)
+       └─ text forward                                     EXTEND: execution/forward/visit.h
+           embed(ids, x): ops::embedding → ops::scatter(merged, indices, x) → rmsnorm(embedding_norm)
+           (exact splice order vs the upstream loop model is Step M6-Q; the golden test pins it)
+```
+
+### Decisions (each is Issue question ↔ resolution; maintainer may override)
+
+- **D1 — spine ownership (Q4/ownership):** duplicate the architecture-neutral prefill spine
+  (session/use-spans/handoff/scatter) into `src/models/inkling2/` rather than lifting it to a shared
+  layer. Family separation is an existing rule; a shared layer would be a new generic abstraction
+  AGENTS.md discourages. The two copies may drift; the ops layer is the shared truth.
+- **D2 — placement:** tower whole on `vision_rank` (`--vision-device`), peer ranks receive merged
+  output by device-to-device copy — the existing qwen TP2 handoff pattern, not vLLM's full
+  replication (VRAM: one 0.64 GB copy at tp 2).
+- **D3 — storage (Q2):** converter imports the tower BF16 verbatim first (exact oracle possible);
+  Q8 assignment is added as a recipe variant and adopted only if it passes its own oracle and the
+  VRAM win is measured. Single default per artifact; no runtime switch.
+- **D4 — attention geometry (from 01/03):** extend `packed_softmax_attention` with a D=64/H=16
+  registration, **one launch per image** (uniform `segment_length = 1 + h·w` including the CLS),
+  scale 1/√64. TensorFold's `vision_kernel<64,8>` validates this route.
+- **D5 — numerics (from 02):** normalize once with `RN32((v−127.5)/127.5)` (no CLIP round-trip,
+  no `v·RN32(2/255)−1` multiplication form); LayerScale double-round `bf16(res + bf16(γ·update))`;
+  exact-erf GELU everywhere; posemb one round before add; RoPE θ=10000, fp32, one BF16 round.
+  Acceptance for the tower e2e: `rel(got) ≤ 1.25·rel(bf16 vs fp32)`.
+- **D6 — images only:** reject video (`t > 1`) and any `image_grid_thw` t>1 at the processor;
+  `temporal_patch_size: 2` stays a parsed constant (D5's single-frame path), refusal stated in docs
+  (Q3).
+- **D7 — cap:** `--max-vision-tokens` exceeded → request refused with a clear error (mirror of the
+  qwen frontend), never silent downscale (FreeToken's downscale deviates from the oracle — 02).
+- **D8 — contracts:** no new environment variables; flags, artifact components, and docs change in
+  the same PRs as the code; text-only behavior stays **bit-identical** (proved, not assumed).
+
+## 1. Code structure
+
+```
+tools/
+  convert/inkling2_recipes.py            EDIT   vision component: BF16 verbatim (D3), stacking rules,
+                                                processor configs into the artifact
+  inkling2_vision/golden.py              NEW    CPU golden generator (transformers oracle,
+                                                gatilin tower-only weights; fixture set §M0)
+  capy_flash/…synthetic inkling2 artifact EDIT  tiny vision component (own small vision config)
+
+include/ninfer/ops/
+  scaled_residual_add.h                  NEW    op D5 (LayerScale)
+  rope.h                                 EDIT   new Vision axial 2-D mode (head_dim=rotary=64)
+  softmax_attention.h                    EDIT   packed mode contract: D64 registration, out stride
+
+src/ops/
+  wrapper|launcher|kernel/scaled_residual_add.*  NEW
+  rope/…, softmax_attention/dense/packed/…       EDIT  new geometry registrations
+  vision_pos_embed/…                             EDIT  D=1024 fast path (bits == generic path)
+  linear/<qtype>/…_dispatch.cpp                  EDIT  shape registrations §2.6
+
+src/models/inkling2/
+  config.{h,cpp}                         EDIT   VisionConfig + parse_vision_config; accept `vision`
+                                                component in parse_config; keep refusal for video
+  instance.cpp                           EDIT   validate_options: drop the --vision refusal
+  load/vision.cpp                        NEW    component binding (names §2.2)
+  execution/vision.{h,cpp}               NEW    VisionEncoder + VisionWorkspaceLayout
+  execution/vision_parameters.{h,cpp}    NEW    device parameter pack (fused qkv, joined bias)
+  execution/forward/visit.h              EDIT   embed(): optional visual scatter before embedding-norm
+  execution/forward.h / text ctx         EDIT   carry per-chunk {embeddings, indices} into embed()
+  program/vision_control.{h,cpp}         NEW    plan_vision_control / build_vision_control
+  program/vision_prefill.h               NEW    VisionPrefillPlan / VisionUseSpan / session
+  program/planning/*, transactions/*     EDIT   spans at request plan; control at admission;
+                                                PrefillWork vision_items/vision_patches filled
+  frontend/processor.{h,cpp}             NEW    image → PreparedMediaPayload (host patches)
+  frontend/prompt_layout.cpp             EDIT   placeholder-run expansion of <|unused_200054|>
+  frontend/frontend.cpp                  EDIT   max_item_vision_tokens wiring; payload caps
+  sources.cmake / *_sources.cmake        EDIT
+
+tests/
+  convert/…                              NEW    recipe exactness + config framing
+  models/… test_inkling2_vision_config, _processor, _control_tables        cpu label where host-only
+  ops/… test_scaled_residual_add, test_rope_vision_axial, test_packed_attention_d64,
+        test_vision_pos_embed_1024                                          oracle suites
+  models/… test_inkling2_vision_encoder (real tower weights), _splice,
+        _prefill_session (synthetic artifact), serve schema image tests     existing labels
+
+docs/  README.md, serving docs, weight-conversion, maintainer/inkling2-model.md (scope table),
+       model card; install.sh + launcher + schema tests in the same PRs as behavior (CONTRIBUTING).
+```
+
+## 2. APIs
+
+### 2.1 `inkling2::VisionConfig` (`config.h`)
+```cpp
+struct VisionConfig {                  // every value from vision_config JSON; no defaults except
+    std::uint32_t depth;               //   rope_theta when `rope_parameters` is absent
+    std::uint32_t hidden_size;         // 1024
+    std::uint32_t num_heads;           // 16  → head_dim = 64 (must divide exactly)
+    std::uint32_t mlp_ratio;           // 4
+    std::uint32_t patch_size;          // 20   (native_patch_size; no spatial_merge alias needed)
+    std::uint32_t merge_size;          // 2    (adapter_merge_size)
+    std::uint32_t posemb_grid_size;    // 32
+    std::uint32_t projection_hidden;   // 4096
+    std::uint32_t text_hidden_size;    // 2304 (must equal text hidden_size — checked)
+    std::uint32_t temporal_patch_size; // 2, parsed; t>1 input refused (D6)
+    float layer_norm_eps;              // 1e-5
+    float rope_theta;                  // 10000 default
+};
+[[nodiscard]] VisionConfig parse_vision_config(const artifact::Json&); // every member read or
+                                                                       // checked; unknown = error
+```
+`parse_config(directory, options)` accepts the `vision` component only when
+`options.vision`; an artifact without it + `--vision` fails at startup with a named message
+(same policy as the Qwen text-only + `--vision` route).
+
+### 2.2 Artifact weight names (`load/vision.cpp`)
+```
+vision/patch_embedding                       [1024,1200]  no bias
+vision/position_embedding                    [1024, 1024] (32² rows)
+vision/class_embedding                       [1024]
+vision/cls_position_embedding                [1024]
+vision/layers/<i>/norm1_{weight,bias}  norm2_{weight,bias}
+vision/layers/<i>/attention/{query,key,value,output}{,_bias}   fused at load → qkv [3072,1024]
+vision/layers/<i>/layerscale_1, layerscale_2                    [1024] γ
+vision/layers/<i>/mlp/{fc1,fc2}                                 no bias
+vision/merger/{fc1,fc2}                        4096→4096, 4096→2304; no bias
+```
+Fusion into `VisionLayerParameters { Tensor qkv, qkv_bias, out, out_bias, norm1_w/b, norm2_w/b,
+ls1, ls2, fc1, fc2; }` and a `VisionParameters` root follows the qwen
+`execution/parameters.cpp:214-248` pattern (joined bias = one contiguous tensor). Tower bound only
+on `vision_rank`.
+
+### 2.3 `VisionEncoder` (`execution/vision.h`)
+```cpp
+struct VisionItemView {           // host payload, already prepared by the processor
+    const core::Tensor& patches;  // BF16 [P_sub, 1200] host, tile-major (patch P_sub = t·h·w·4)
+    std::uint32_t h, w;           // patch grid in merge-tiles (merged_count = h·w)
+};
+class VisionEncoder {             // owns nothing persistent; workspace passed in
+  public:
+    VisionEncoder(const VisionParameters&, const VisionConfig&);
+    // One image per call (D4). Control tables §2.4. merged_out: BF16 [text_hidden, h·w] device,
+    // written into the handoff region of the caller's workspace.
+    void encode(const VisionItemView&, const VisionItemControl&, Tensor& merged_out,
+                cudaStream_t) const;
+    [[nodiscard]] static VisionWorkspaceLayout workspace(const VisionConfig&,
+                                                         std::uint32_t max_patches_per_item);
+};
+```
+Stage order (all device): H2D patches → `ops::linear` patchify (no bias) → `ops::vision_pos_embed_add`
+(4 host taps) → prepend CLS row (`class_embedding + cls_position_embedding`, one add, at column 0
+of `[1024, 1+P_sub]`) → 23 × { `layer_norm` → `linear` qkv + `add_bias` → view 3 planes →
+`ops::rope` (axial-2D D64; CLS row identity) → `ops::packed_softmax_attention` (segment = 1+P_sub,
+non-causal) → `linear` out + `add_bias` → **`ops::scaled_residual_add`(x, ls1, attn)** →
+`layer_norm` → `linear` fc1 → `gelu(Exact)` → `linear` fc2 →
+**`ops::scaled_residual_add`(x, ls2, mlp)** } → drop CLS column → zero-copy view
+`[4096, h·w]` (valid by tile-major packing, 03 §5) → `linear` merger fc1 → `gelu(Exact)` →
+`linear` fc2 → merged_out. `layer_norm` eps = `layer_norm_eps` (1e-5). The last block's pre-LN of
+the next layer follows the oracle's residual convention (`ln_pre` equivalent: HF applies `ln_1`
+per layer; no trailing LN — check `Inkling2VisionModel.forward` for a post-layers norm and mirror
+it exactly; pinned by the stage goldens).
+
+### 2.4 Control tables (`program/vision_control.h`)
+```cpp
+struct VisionItemControl {           // host-built at admission, uploaded per chunk as needed
+    std::uint32_t patch_begin, patch_count;     // index into the request patch payload
+    std::uint32_t merged_count;                 // h·w; == placeholder run length
+    std::uint32_t segment_length;               // 1 + 4·merged_count (CLS + sub-patches)… see note
+    core::Tensor scatter_indices;               // I32 [merged_count] prompt-token positions
+    core::Tensor rope_positions;                // I32 [1+P_sub, 2]; CLS (0,0), patch (x+1, y+1)
+    core::Tensor table_indices;                 // I32 [4, P_sub]   (CLS row: index 0 weight 0 …
+    core::Tensor table_weights;                 // FP32 [4, P_sub]   handled by not adding posemb)
+};
+```
+Note: attention runs over **sub-patches** (P_sub = 4·h·w), so `segment_length = 1 + P_sub`; the
+merged count governs placeholders/output columns. Taps reproduce
+`vision_utils.get_vision_interpolation_indices_and_weights` (align_corners=False, bilinear) exactly
+— the host builder mirrors `qwen3_5/program/vision_control.cpp:161-193` with the 32² grid.
+
+### 2.5 Session (`program/vision_prefill.h`)
+Mirror the qwen mechanism (D1): `VisionUseSpan` per suffix item (skipped if prefix-covered),
+`VisionPrefillSession::prepare_chunk(begin, len)` caps chunks at item boundaries and encodes each
+item lazily into the handoff; encoder rank records an event, `vision_rank ≠ 0` peer memcpy's the
+merged block into its own handoff and both sides order as in qwen `vision.cpp:617-641`; host patch
+payloads are freed after encode. Startup plan (max merged extent from `--max-vision-tokens`) feeds
+`VisionWorkspacePlan`-equivalent sizing at inkling2 start.
+
+### 2.6 Ops: new + extended (exact contracts + oracle criteria in the tests)
+- **NEW `ops::scaled_residual_add(x, gamma, update, stream)`** — `x[D,T]` BF16 in place,
+  `gamma[D]` BF16 broadcast over columns; per element `x ← bf16(f32(x) + f32(bf16(f32(γ)·f32(update))))`
+  (D5 double rounding). FP64 naive oracle; unbounded D, T.
+- **`rope` new mode (rope.h doc + kernel):** Vision axial 2-D: `head_dim = rotary_dim = 64`,
+  positions `[T,2]`; pairs 0..15 axis 0, 16..31 axis 1; `φ = pos · θ^(−2·(i%16)/32)`;
+  interleaved rotation over the full 64 dims; FP32 math, one BF16 round; CLS row uses position
+  (0,0) → identity handled by positions, not a kernel special case. Registered geometry 16 heads.
+- **`packed_softmax_attention`:** add D=64/Hq=Hkv=16 registration, scale `1/√64`, equal segments per
+  launch (per-image, D4); contiguous in/out; no score-bias inputs (biases pre-applied).
+- **`vision_pos_embed_add`:** keep the [4,P] host-weight contract; add a D=1024 vectorized fast
+  path **bit-identical** to the generic path (parity test).
+- **`linear` registrations** (per stored qtype of D3, BF16-direct first):
+  `[1024,1200]`, `[1024,1024]`, `[3072,1024]`, `[4096,1024]`, `[1024,4096]`, `[4096,4096]`,
+  `[2304,4096]`; extents P_sub ∈ {4,…,4·max_vision_tokens} ∪ {merged V ∈ [1, max_vision_tokens]}.
+
+## 3. Steps — each closes with its test
+
+| # | Deliverable | Files (§1) | Verification (committed, named) | Done means |
+|---|---|---|---|---|
+| **M0** | Golden harness (CPU, no GPU): fixture set {320×240, 40×40, 129×61 (`w≡2 mod 4`), 2-image batch, near-max 4096 cap test excluded}; dumps: processor `pixel_values` FP32 + post-round BF16 + `image_grid_thw`; posemb taps/weights; rope positions; per-stage activations {embed+CLS, after layer 0, after layer 22, merger fc1 out, merged final}; FP64 reference tower output. | `tools/inkling2_vision/golden.py` | `check_golden.py` re-runs deterministically; manifest of SHA-256s; committed small goldens | goldens reproducible from `transformers` + `gatilin/inkling-2-mini-vision-encoder` (public, SHA-pinned 422 tensors) |
+| **M1** | Converter: `vision` component (BF16 verbatim, D3), processor configs stored; synthetic inkling2 artifact gains a tiny vision component (depth 2, hidden 128, heads 4, grid 8) | `inkling2_recipes.py`, synth-artifact tooling | `tests/convert/…`: stored BF16 bytes **exact** vs source tensors; directory framing; configs round-trip; synthetic artifact loads | `--components text,mtp,dflash2,vision` produces loadable v3 artifact |
+| **M2** | `VisionConfig` + `parse_config` accepts the component; video/t>1 refused; `--vision` without component refuses with named error; text-only startup untouched | `config.{h,cpp}`, `instance.cpp` | `tests/models/test_inkling2_vision_config.cpp` (`cpu`): full-member parse, unknown-member error, θ default 10000, text_hidden mismatch error, refusal messages | refusals limited to video/missing-component |
+| **M3** | Host control/patch math: bilinear taps builder, rope position table (CLS (0,0), +1 offsets), tile-major patch packing order, placeholder-run expansion lengths | `program/vision_control.{h,cpp}`, `frontend/processor.{h,cpp}` (host parts), `prompt_layout.cpp` | `tests/models/test_inkling2_vision_control_tables.cpp` (`cpu`) vs M0 taps/positions **byte-exact**; patch-order property test (merge-view reshape == oracle reshape); run-length cases | every table matches the oracle byte-for-byte |
+| **M4** | New/extended Ops | §2.6 | `tests/ops/test_scaled_residual_add` FP64 oracle incl. double-round boundary; `test_rope_vision_axial` incl. CLS identity; `test_packed_attention_d64` vs dense reference at segment {5, 1+4, 1+P odd, big}, incl. per-image batching; `test_vision_pos_embed_1024` bit-parity vs generic path; linear-shape dispatch registration parity vs reference route | all ops qualified per op-development.md; no route chosen on rows without stating bit-equality |
+| **M5** | Host image path: decode → resize (mult 40, upstream policy from `image_processing_inkling2.py`) → fused norm `RN32((v−127.5)/127.5)` → [P_sub,1200] payload; cap = reject (D7) | `frontend/processor.{h,cpp}` | `tests/models/test_inkling2_vision_processor.cpp` (`cpu`): patches **bit-exact** vs M0 on all fixtures incl. odd sizes; cap error; JPEG/PNG/WebP paths | one-rounded norm matches HF (`rescale_and_normalize` fused) |
+| **M6** | Tower forward (device) + splice point question resolved: read `Inkling2LoopModel` — visual embeddings replace `inputs_embeds` **before or after** the text embedding-norm? Pin, then wire `Forward::embed` (`visit.h:293`) | `execution/vision.{h,cpp}`, `vision_parameters.{h,cpp}`, `load/vision.cpp`, `forward/visit.h` | `test_inkling2_vision_encoder` vs M0 stage goldens on real tower weights, criterion `rel ≤ 1.25·rel(bf16 vs fp32)` (02); `test_inkling2_vision_splice` on synthetic: columns at indices exactly the merged block, others bit-identical | stage dumps match at every boundary; wrong splice cannot pass |
+| **M7** | Program integration: use-spans, admission control build, session lazy encode, TP2 handoff, `PrefillWork{vision_items,vision_patches}` accounting, payload release | `program/*`, `transactions/materialization.cpp` | synthetic-artifact integration: single request with image; determinism across runs; prefix-reuse skips encoded spans; `--max-concurrency 2..16` with image-bearing prompts (prefix reuse off per model rules); tp2 handoff test | scheduler cost features exact; no encode on prefix-covered items |
+| **M8** | Serving/CLI contract: refusals removed (`config.cpp:221`, `instance.cpp:63`), OpenAI `image_url` + Anthropic image parts on this model, streaming, multi-image, tools+images, cap/flag errors; CLI image input | serve/translate, schema tests, docs/serving.md | `test_openai_schema` / `test_anthropic_schema` image cases for `inkling-2-mini`; observable error strings; `ninfer` CLI fixture run | schema tests and serving docs change in the same commit as behavior |
+| **M9** | Docs/packaging: README row + drop "text only" sentence, inkling2-model.md scope table (Not-supported row deleted), weight-conversion guide, launcher, install.sh, model card; `tools/check_docs.py` | docs, install.sh | doc links + `git diff --check`; `check_docs`; recipe doc matches converter flags | one authority updated per contract, no parallel docs |
+| **M10** | Gates: text-path **bit-identical** proof (text-only outputs before/after, exact compare + greedy gate `tools/tp2/gate.sh`); measured: vision prefill ms per size class, per-card VRAM at 1/16 lanes, context capacity delta, decode tok/s ABBA vs baseline; optional Q8 route (03/02 numerics) only if it wins | — | recorded per AGENTS.md (target, workload, hardware, summarized result); classification: existing text paths bit-identical, new visual path qualified by M0–M6 evidence | release-ready artifact `--components text,mtp,dflash2,vision`; claims within measured scope |
+
+Dependency order: M0 → M1 → M2 → (M3, M4 in parallel) → M5 → M6 → M7 → M8 → M9 → M10. M0/M3/M5
+host tests run on CPU (register in `tests/cmake/TestLabels.cmake` `cpu`). Each PR maps to the Issue
+and to one coherent decision per CONTRIBUTING (M0–M5 is arguably two PRs: converter/config vs
+ops/host-math; decide with the maintainer).
+
+## 4. Risks / open items to resolve during implementation
+
+1. **Splice position** (M6-Q): embedding→scatter→norm vs norm→scatter — pinned from
+   `modeling_inkling2_loop.py` `Inkling2LoopModel`; the splice test is built to fail on the wrong
+   choice.
+2. **Post-layers norm / ln_pre placement** in the tower (M6 stage goldens pin it).
+3. **Resize policy** exactly from `image_processing_inkling2.py` (M5 goldens pin it).
+4. **Packed-attention D64 kernel**: if the D=72 specialization doesn't generalize cheaply, the
+   fallback is a capy kernel following TensorFold's `vision_kernel<64,8>` strategy (03 §4) — same
+   test either way.
+5. Maintainer answers to Issue Q1–Q6 (esp. D1 spine duplication and D3 storage) may re-shape M1/M7;
+   everything below the model layer (M3/M4/M5) is decision-independent.
+6. Evidence gaps to keep visible: no reference implementation was executed during evaluation
+   (source-reading + IEEE enumeration only, per `notes/vision-baselines/03` caveats) — M0/M6 are the
+   first executed-oracle evidence and are ordered first for that reason.
