@@ -23,6 +23,9 @@ The DFlash2 drafter (component ``dflash2``) stores its projections Q8 (``q8_g32_
 as the official Qwen recipes store theirs, except the convolution kernel projections and the
 selector's hidden projection (BF16). Per layer the query, key and value rows form one parent (the
 key and value rows also project the context) and the MLP gate and up rows another.
+
+The vision tower (component ``vision``) keeps its stored BF16 words: no assignment applies to it, and
+its rows are never stacked, so every parameter is one parent of its own.
 """
 
 from __future__ import annotations

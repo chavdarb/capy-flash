@@ -24,6 +24,14 @@ The unembedding is stored padded to vocab_size with zero rows. Tokenizer and tem
 
 Check: the checkpoint is reloaded with Inkling2LoopForCausalLM.from_pretrained(dtype=float32) and every parameter
 must equal, bit for bit, the generator's (BF16-rounded / dequantized) values; then one forward in fp32 and fp64.
+
+A tiny image tower is written next to the text weights under the real checkpoint's original names
+(model.visual.*), all BF16: the embeddings (patch projection, the [grid^2, hidden] interpolation table, the class
+token and its position), the pre-LayerNorm, per layer two LayerNorms, the query/key/value/output projections with
+their biases, two layer scales and a biased MLP, and the two-matrix merger projector (model.visual.proj_in and
+proj_out, with biases only under --vision-projector-bias). The tower is built from the transformers
+Inkling2VisionModel class, so its names, shapes and dtype are the reference's; the directory is reloaded once more
+with Inkling2LoopForConditionalGeneration and every vision parameter must equal the generator's BF16-rounded value.
 """
 
 from __future__ import annotations
@@ -80,7 +88,15 @@ def synth_config(source, a):
         num_experts_per_tok=a.topk,
         intermediate_size=a.inter,
     )
-    cfg["vision_config"]["text_hidden_size"] = a.hidden
+    cfg["vision_config"].update(
+        hidden_size=a.vision_hidden,
+        num_hidden_layers=a.vision_layers,
+        num_attention_heads=a.vision_heads,
+        posemb_grid_size=a.vision_posemb,
+        projection_hidden_dim=a.vision_proj,
+        projector_bias=a.vision_projector_bias,
+        text_hidden_size=a.hidden,
+    )
     cfg.pop("mtp_config", None)
     return cfg
 
@@ -231,6 +247,45 @@ def original_name(name):
     raise KeyError(name)
 
 
+VISION_RENAMES = [  # transformers vision parameter name piece -> original name piece
+    ("embeddings.position_embedding.weight", "embeddings.position_embedding"),
+    ("pre_layernorm.", "ln_pre."),
+    ("layernorm_before.", "ln_1."),
+    ("layernorm_after.", "ln_2."),
+    ("lambda_1", "ls_1.gamma"),
+    ("lambda_2", "ls_2.gamma"),
+    ("mlp.fc1.", "mlp.c_fc."),
+    ("mlp.fc2.", "mlp.c_proj."),
+]
+
+
+def vision_original_name(name):
+    """transformers vision parameter name (without the tower prefix) -> the original checkpoint name."""
+    if name.startswith("merger."):
+        return "model.visual." + name.replace("merger.linear_1.", "proj_in.").replace("merger.linear_2.", "proj_out.")
+    renamed = name
+    for hf, orig in VISION_RENAMES:
+        renamed = renamed.replace(hf, orig)
+    return "model.visual.backbone." + renamed
+
+
+def vision_value(gen, name, shape):
+    """The synthetic value of one vision-tower parameter, by role."""
+    if name.endswith(("layernorm_before.weight", "layernorm_after.weight", "pre_layernorm.weight")):
+        return 1.0 + gen.normal(shape, 0.1)
+    if name.endswith(("layernorm_before.bias", "layernorm_after.bias", "pre_layernorm.bias")):
+        return gen.normal(shape, KNOBS["bias_std"])
+    if name.endswith(("lambda_1", "lambda_2")):  # the layer scales the reference initializes at 0.1
+        return 0.1 + gen.normal(shape, 0.05)
+    if name in ("embeddings.class_embedding", "embeddings.cls_position_embedding"):
+        return gen.normal(shape, 1.0)
+    if name.endswith(".bias"):
+        return gen.normal(shape, 0.1)
+    if len(shape) == 2:  # every linear and the position table
+        return gen.normal(shape, 1.0 / math.sqrt(shape[-1]))
+    raise ValueError(f"no synthetic vision rule for {name} {tuple(shape)}")
+
+
 def quant_config(tensors, nvfp4_names, mxfp8_names):
     f32 = sorted(k for k, v in tensors.items() if v.dtype == torch.float32 and "experts" not in k)
     bf16 = sorted(k for k, v in tensors.items() if v.dtype == torch.bfloat16 and k != "model.llm.unembed.weight")
@@ -284,7 +339,7 @@ def quant_config(tensors, nvfp4_names, mxfp8_names):
 
 def generate(a):
     from safetensors.torch import save_file
-    from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
+    from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig, Inkling2VisionConfig, Inkling2VisionModel
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -336,6 +391,14 @@ def generate(a):
             expected[f"model.layers.{i}.mlp.experts.{hf}"] = deinterleave(dense) if w == "w13_weight" else dense
             (nvfp4_names if quant is nvfp4 else mxfp8_names).append(base + w)
 
+    # The image tower: the reference class provides the names and shapes, the generator the values.
+    vision_expected = {}
+    tower = Inkling2VisionModel(Inkling2VisionConfig(**cfg["vision_config"]))
+    for name, p in tower.named_parameters():
+        value = vision_value(gen, name, tuple(p.shape)).to(torch.bfloat16).float()
+        vision_expected["model.vision_tower." + name] = value
+        tensors[vision_original_name(name)] = value.to(torch.bfloat16).contiguous()
+
     fname = "model-00001-of-00001.safetensors"
     save_file(tensors, str(out / fname), metadata={"format": "pt"})
     total = sum(t.numel() * t.element_size() for t in tensors.values())
@@ -343,7 +406,7 @@ def generate(a):
         json.dumps({"metadata": {"total_size": total}, "weight_map": {k: fname for k in sorted(tensors)}}, indent=2)
     )
     (out / "hf_quant_config.json").write_text(json.dumps(quant_config(tensors, nvfp4_names, mxfp8_names), indent=1))
-    return config, expected, tensors, total
+    return config, expected, vision_expected, tensors, total
 
 
 def check_reload(out, expected):
@@ -359,6 +422,31 @@ def check_reload(out, expected):
             bad.append(f"{name} shape {tuple(got.shape)}/{tuple(v.shape)} max|d| {d:.3g}")
     extra = sorted(set(sd) - set(expected))
     return model, info, bad, extra
+
+
+def check_vision_reload(out, expected):
+    """The same checkpoint through the conditional class: every tower parameter must equal its BF16 value."""
+    from transformers import Inkling2LoopConfig, Inkling2LoopForConditionalGeneration
+
+    model, info = Inkling2LoopForConditionalGeneration.from_pretrained(
+        str(out),
+        config=Inkling2LoopConfig.from_pretrained(str(out)),
+        dtype=torch.float32,
+        attn_implementation="eager",
+        output_loading_info=True,
+    )
+    sd = dict(model.named_parameters())
+    sd.update(dict(model.named_buffers()))
+    bad = []
+    for name, v in expected.items():
+        got = sd[name].detach().float() if name in sd else None
+        if got is None or got.shape != v.shape or not torch.equal(got, v):
+            bad.append(f"{name}: {'missing' if got is None else f'values or shape {tuple(got.shape)}'}")
+    # only parameters come from the checkpoint; rotary buffers are computed at construction
+    extra = sorted(n for n, _ in model.named_parameters() if n.startswith("model.vision_tower.") and n not in expected)
+    missing = sorted(name for name in info["missing_keys"] if "vision_tower" in name)
+    unexpected = sorted(name for name in info["unexpected_keys"] if "visual" in name or "vision" in name)
+    return bad, extra, missing, unexpected
 
 
 def sample_ids(tokenizer, n):
@@ -386,6 +474,16 @@ def main():
     p.add_argument("--experts", type=int, default=16)
     p.add_argument("--topk", type=int, default=16)
     p.add_argument("--inter", type=int, default=256)
+    p.add_argument("--vision-hidden", type=int, default=256, help="image tower width (heads 4 x head_dim 64)")
+    p.add_argument("--vision-layers", type=int, default=2)
+    p.add_argument("--vision-heads", type=int, default=4)
+    p.add_argument("--vision-posemb", type=int, default=8, help="image position interpolation grid, per side")
+    p.add_argument("--vision-proj", type=int, default=512, help="image projector hidden width")
+    p.add_argument(
+        "--vision-projector-bias",
+        action="store_true",
+        help="give the projector its biases (the real checkpoint has none)",
+    )
     p.add_argument("--tokens", type=int, default=256, help="length of the test sequence written to tokens.txt")
     p.add_argument("--threads", type=int, default=8)
     for k, v in KNOBS.items():
@@ -394,7 +492,7 @@ def main():
     KNOBS.update({k: getattr(a, k) for k in KNOBS})
     inkref.set_threads(a.threads)
     t0 = time.time()
-    config, expected, tensors, total = generate(a)
+    config, expected, vision_expected, tensors, total = generate(a)
     print(f"generated {len(tensors)} tensors, {total / 2**20:.1f} MiB, {time.time() - t0:.1f} s")
     model, info, bad, extra = check_reload(a.out, expected)
     print(
@@ -416,6 +514,13 @@ def main():
     )
     print(f"reload check: {len(expected)} tensors compared, {len(bad)} differ, {len(extra)} not generated {extra[:5]}")
     for b in bad[:10]:
+        print("  DIFF", b)
+    vbad, vextra, vmissing, vunexpected = check_vision_reload(a.out, vision_expected)
+    print(
+        f"vision reload: {len(vision_expected)} tensors compared, {len(vbad)} differ, not generated {vextra[:5]}, "
+        f"missing {vmissing[:5]}, unexpected {vunexpected[:5]}"
+    )
+    for b in vbad[:10]:
         print("  DIFF", b)
 
     from transformers import AutoTokenizer
@@ -441,7 +546,16 @@ def main():
         f"fp32 vs fp64: max|dlogit| {float(d.max()):.3e} mean {float(d.mean()):.3e} logit rms "
         f"{float(l64.pow(2).mean().sqrt()):.3f} top1 agree {agree:.4f}"
     )
-    ok = not bad and not info["missing_keys"] and not extra and torch.isfinite(l64).all()
+    ok = (
+        not bad
+        and not info["missing_keys"]
+        and not extra
+        and not vbad
+        and not vextra
+        and not vmissing
+        and not vunexpected
+        and torch.isfinite(l64).all()
+    )
     print("SYNTHETIC", "OK" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 
