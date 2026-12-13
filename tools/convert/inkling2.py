@@ -199,9 +199,8 @@ def processor_config(root: Path, override: str | Path | None) -> tuple[bytes, di
     """The tower's image processor config and its resource reference: the frontend reads these bytes."""
     path = Path(override) if override is not None else root / PROCESSOR_CONFIG
     if not path.is_file():
-        raise ValueError(
-            f"vision: the checkpoint has no {PROCESSOR_CONFIG}; select one with --resource {PROCESSOR_CONFIG}=PATH"
-        )
+        selected = f"--resource {PROCESSOR_CONFIG}={path}" if override is not None else "the checkpoint"
+        raise ValueError(f"vision: {selected} has no readable {PROCESSOR_CONFIG}")
     data = path.read_bytes()
     try:
         value = json.loads(data.decode("utf-8"))
