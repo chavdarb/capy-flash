@@ -184,9 +184,9 @@ Stage order (all device): H2D patches → `ops::linear` patchify (no bias) → `
 of `[1024, 1+P_sub]`) → `layer_norm` pre-block (`vision/pre_norm`, the modeling `pre_layernorm`;
 position pinned by the M0 goldens) → 23 × { `layer_norm` → `linear` qkv + `add_bias` → view 3 planes →
 `ops::rope` (axial-2D D64; CLS row identity) → `ops::packed_softmax_attention` (segment = 1+P_sub,
-non-causal) → `linear` out + `add_bias` → **`ops::scaled_residual_add`(x, ls1, attn)** →
+non-causal) → `linear` out + `add_bias` → **`ops::scaled_residual_add`(ls1, x, attn)** →
 `layer_norm` → `linear` fc1 → `add_bias` → `gelu(Exact)` → `linear` fc2 → `add_bias` →
-**`ops::scaled_residual_add`(x, ls2, mlp)** } → drop CLS column → zero-copy view
+**`ops::scaled_residual_add`(ls2, x, mlp)** } → drop CLS column → zero-copy view
 `[4096, h·w]` (valid by tile-major packing, 03 §5) → `linear` merger fc1 → `gelu(Exact)` →
 `linear` fc2 → merged_out. `layer_norm` eps = `layer_norm_eps` (1e-5). There is **no** post-layers
 norm (verified in transformers 5.27.1 `Inkling2VisionModel`: embeddings → pre_layernorm → layers →
@@ -218,7 +218,7 @@ payloads are freed after encode. Startup plan (max merged extent from `--max-vis
 `VisionWorkspacePlan`-equivalent sizing at inkling2 start.
 
 ### 2.6 Ops: new + extended (exact contracts + oracle criteria in the tests)
-- **NEW `ops::scaled_residual_add(x, gamma, update, stream)`** — `x[D,T]` BF16 in place,
+- **NEW `ops::scaled_residual_add(gamma, x, update, stream)`** — `x[D,T]` BF16 in place,
   `gamma[D]` BF16 broadcast over columns; per element `x ← bf16(f32(x) + f32(bf16(f32(γ)·f32(update))))`
   (D5 double rounding). FP64 naive oracle; unbounded D, T.
 - **`rope` new mode (rope.h doc + kernel):** Vision axial 2-D: `head_dim = rotary_dim = 64`,

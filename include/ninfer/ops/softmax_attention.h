@@ -60,13 +60,28 @@ struct CausalAttentionExecutionEnvelope {
 /**
  * Packed block-diagonal dense, non-causal attention over equal-length segments.
  *
- * The registered profile is D=72, Hq=Hkv=16, scale=1/sqrt(72). q/k/v are BF16 [72,16,T]
- * with contiguous feature and head dimensions; their token stride may be padded. out is contiguous
- * BF16 [72,16,T]. T is divisible by segment_length and consecutive ranges
+ * Two profiles are registered:
+ *
+ * - D=72, Hq=Hkv=16, scale=1/sqrt(72) (Qwen3.8 vision).
+ * - D=64, Hq=Hkv=16, scale=0.125 = 1/sqrt(64) (Inkling 2 Mini vision; the oracle uses
+ *   head_dim**-0.5). The caller launches one image per call, so each launch carries equal
+ *   segments; a full-image launch uses segment_length = 1 + sub-patches including the CLS row.
+ *
+ * q/k/v are BF16 [D,16,T] with contiguous feature and head dimensions; their token stride may be
+ * padded. out is contiguous BF16 [D,16,T]. T is divisible by segment_length and consecutive ranges
  * [s*segment_length,(s+1)*segment_length) are independent segments: each query attends every key
  * of its segment and no score crosses a segment boundary. q/k/v/out are mutually non-overlapping,
  * inputs are unchanged, out is completely overwritten, and the Op has no persistent state side
  * effect or transient workspace.
+ *
+ * The shared numerical contract above applies. The Inkling 2 target is SDPA semantics — BF16
+ * inputs and output, FP32 score and Softmax accumulation, and FP32-accumulated P*V; probabilities
+ * are not rounded to BF16. The committed golden path is exactly that SDPA form, and the eager
+ * BF16-probability form is observably different and is not the target
+ * (tools/inkling2_vision/README.md answer (g)). The D=64 kernel is not implemented yet: after
+ * full validation that profile throws (see the dispatch point in
+ * src/ops/softmax_attention/dense/packed/packed_softmax_attention.cpp) because the packed flash
+ * kernel hardcodes D=72.
  */
 void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               AttentionHeadGeometry geometry, float scale,

@@ -10,8 +10,8 @@
 namespace ninfer::ops {
 
 /**
- * Applies split-half NeoX RoPE in place. For pair i in [0,rotary_dim/2), angle phi(i,t), and
- * each head:
+ * Applies RoPE in place. Every mode except Vision axial 2-D is split-half NeoX: for pair
+ * i in [0,rotary_dim/2), angle phi(i,t), and each head:
  *
  *   ideal[i]              = x[i] * cos(phi) - x[i+R/2] * sin(phi)
  *   ideal[i+rotary_dim/2] = x[i+R/2] * cos(phi) + x[i] * sin(phi).
@@ -24,6 +24,25 @@ namespace ninfer::ops {
  *   the same frequency as Text 1-D.
  * - Vision 2-D: positions I32 [T,2], head_dim=rotary_dim=72; pairs 0..17 use axis 0 and pairs
  *   18..35 use axis 1, each with local frequency theta^(-2*(i%18)/36).
+ * - Vision axial 2-D (Inkling 2 Mini): positions I32 [T,2] with positions[t]=(row,col), the
+ *   coordinate order of the Inkling 2 golden rope tables (CLS row (0,0), patches 1-indexed);
+ *   head_dim=rotary_dim=64, and all 64 dimensions rotate with no unchanged tail. Pairing is
+ *   adjacent interleaved pairs (2j,2j+1), j in [0,32) — not the split-half geometry of the
+ *   modes above:
+ *
+ *     out[2j]   = x[2j]*cos(phi_j) - x[2j+1]*sin(phi_j)
+ *     out[2j+1] = x[2j+1]*cos(phi_j) + x[2j]*sin(phi_j)
+ *     phi_j     = float(positions[t,axis(j)]) * theta^(-2*(j%16)/32),
+ *
+ *   with axis(j)=1 (the width coordinate) for j in [0,16) and axis(j)=0 (the height coordinate)
+ *   for j in [16,32). The width block carries the low dimension because the oracle composes
+ *   cat([freq_w,freq_h]).repeat_interleave(2) over an (N,2)=(row,col) position table and rotates
+ *   each interleaved channel pair (oracle Inkling2VisionRotaryEmbedding.recomposition_frequencies
+ *   and rotate_pairwise/apply_rotary_pos_emb_vision, native_source modeling_inkling2.py:927-930
+ *   and :933-949). Angles are FP32 products with FP32 sin/cos, and each rotated value receives
+ *   exactly one BF16 round (the oracle's single FP32->BF16 cast). Position (0,0) makes every
+ *   angle zero, so the CLS row passes through as a bit-exact identity handled by positions, not
+ *   by a kernel special case.
  *
  * With a YaRN table installed on the device (rope_install_text_yarn below) for this rotary_dim and
  * theta, both Text modes take phi(i,t) = positions[axis(i),t] * inv_freq[i] (the FP32 product)
@@ -32,13 +51,17 @@ namespace ninfer::ops {
  * positions is contiguous and theta is positive and finite. Q/K tensors are BF16
  * [head_dim,heads,T] with positive head counts, contiguous head features and heads, and an optional
  * padded token stride. The registered optimized domains are D256/R64 Text Q/K head geometries
- * 24/4 and 16/2, D128/R128 1-D Text geometry 32/8, plus Vision geometry 16/16. q and k must not
- * overlap one another or positions. The Op mutates only dimensions [0,rotary_dim) of the supplied
+ * 24/4 and 16/2, D128/R128 1-D Text geometry 32/8, plus Vision geometry 16/16, and Vision axial
+ * 2-D geometry 16/16. q and k must not overlap one another or positions. The Op mutates only
+ * dimensions [0,rotary_dim) of the supplied
  * Q/K tensor storage. The oracle evaluates the rotated dimensions naively in FP64 from the
  * represented inputs. The updated BF16 values are promoted and compared directly with that result;
  * output storage rounding belongs to the Op's numerical criterion, not the oracle. Unrotated
  * dimensions remain bit-exact. Private kernel arithmetic is implementation-defined. The Op uses no
- * workspace; its only persistent state is the YaRN table.
+ * workspace; its only persistent state is the YaRN table. The D=64 axial kernel is not implemented
+ * yet: after full validation that geometry throws (see the dispatch point in
+ * src/ops/wrapper/rope.cpp) because the fixed Vision2D kernel is D=72 and the generic kernel
+ * rotates split-half pairs, so no current launch detail can express the interleaved pairing.
  */
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
           cudaStream_t stream);

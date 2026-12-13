@@ -11,8 +11,9 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kTextHeadDim = 256;
-constexpr std::int32_t kVisionDim   = 72;
+constexpr std::int32_t kTextHeadDim    = 256;
+constexpr std::int32_t kVisionDim      = 72;
+constexpr std::int32_t kVisionAxialDim = 64;
 
 std::int64_t numel_allow_zero(const Tensor& tensor, const char* label) {
     bool zero      = false;
@@ -82,10 +83,10 @@ void require_positions_storage(const Tensor& positions) {
 
 void require_model_mode(int axes, int rotary_dim, std::int32_t head_dim) {
     if (axes == 2) {
-        if (head_dim != kVisionDim || rotary_dim != kVisionDim) {
-            throw std::invalid_argument("rope: 2-D Vision mode requires head_dim=rotary_dim=72");
-        }
-        return;
+        if (head_dim == kVisionDim && rotary_dim == kVisionDim) { return; }
+        if (head_dim == kVisionAxialDim && rotary_dim == kVisionAxialDim) { return; }
+        throw std::invalid_argument(
+            "rope: 2-D modes require head_dim=rotary_dim=72 (Vision) or 64 (Vision axial 2-D)");
     }
     if (axes == 1 && head_dim == 128 && rotary_dim == 128) { return; }
     if (head_dim != kTextHeadDim || rotary_dim > kTextHeadDim) {
@@ -109,7 +110,7 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
     (void)numel_allow_zero(k, "k");
     const std::int32_t tokens   = q.ne[2];
     const int axes              = position_axes(positions, tokens);
-    const std::int32_t head_dim = axes == 2 ? kVisionDim : q.ne[0];
+    const std::int32_t head_dim = q.ne[0];
     const std::int32_t q_heads  = q.ne[1];
     const std::int32_t k_heads  = k.ne[1];
     require_model_mode(axes, rotary_dim, head_dim);
@@ -119,6 +120,14 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
     require_positions_storage(positions);
     if (q.data == nullptr || k.data == nullptr) {
         throw std::invalid_argument("rope: q/k data must be non-null");
+    }
+    if (axes == 2 && rotary_dim == kVisionAxialDim) {
+        // Dispatch point for the Vision axial 2-D D=64 mode (rope.h). The fixed Vision2D kernel
+        // is hardcoded to D=72 and the generic kernel rotates split-half pairs (pair, pair+half),
+        // so no existing launch detail can express the interleaved-adjacent D=64 pairing. Until
+        // the implementation step adds that kernel, the validated geometry must throw here
+        // instead of falling through to a wrong-pairing rotation.
+        throw std::invalid_argument("rope: vision axial 2-D D=64 kernel pending");
     }
     detail::rope_launch(positions, rotary_dim, theta, q, k, stream);
 }
@@ -130,13 +139,17 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaS
     const std::int64_t x_numel  = numel_allow_zero(x, "tensor");
     const std::int32_t tokens   = x.ne[2];
     const int axes              = position_axes(positions, tokens);
-    const std::int32_t head_dim = axes == 2 ? kVisionDim : x.ne[0];
+    const std::int32_t head_dim = x.ne[0];
     const std::int32_t heads    = x.ne[1];
     require_model_mode(axes, rotary_dim, head_dim);
     require_tensor_layout(x, "tensor", head_dim, heads, tokens);
     if (x_numel == 0) { return; }
     require_positions_storage(positions);
     if (x.data == nullptr) { throw std::invalid_argument("rope: tensor data must be non-null"); }
+    if (axes == 2 && rotary_dim == kVisionAxialDim) {
+        // Same dispatch point as the q/k form: the D=64 interleaved axial kernel is pending.
+        throw std::invalid_argument("rope: vision axial 2-D D=64 kernel pending");
+    }
     detail::rope_single_launch(positions, rotary_dim, theta, x, stream);
 }
 
