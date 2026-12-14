@@ -13,9 +13,9 @@ ARTIFACT = "capy-flash-inkling2-mini-nvfp4"
 
 @pytest.fixture
 def install(tmp_path):
-    models = tmp_path / "models" / "inkling2-mini"
-    models.mkdir(parents=True)
     for suffix in ("", "-vision"):
+        models = tmp_path / "models" / f"inkling2-mini{suffix}"
+        models.mkdir(parents=True)
         (models / f"{ARTIFACT}{suffix}.ninfer").touch()
     release = tmp_path / "capy-flash-release"
     (release / "bin").mkdir(parents=True)
@@ -65,8 +65,8 @@ def launch(install, vision, *args):
 )
 def test_installed_artifact_and_context_follow_effective_vision(install, vision, flags, enabled):
     result = launch(install, vision, *flags)
-    name = f"{ARTIFACT}{'-vision' if enabled else ''}.ninfer"
-    path = install / "models" / "inkling2-mini" / name
+    suffix = "-vision" if enabled else ""
+    path = install / "models" / f"inkling2-mini{suffix}" / f"{ARTIFACT}{suffix}.ninfer"
     assert result.returncode == 0, result.stderr
     context = 196608 if enabled else 253952
     assert result.stdout.splitlines() == [f"artifact={path}", f"context={context}", f"vision={int(enabled)}"]
@@ -74,10 +74,10 @@ def test_installed_artifact_and_context_follow_effective_vision(install, vision,
 
 
 def test_missing_vision_artifact_prints_build_command_but_custom_path_wins(install):
-    (install / "models" / "inkling2-mini" / f"{ARTIFACT}-vision.ninfer").unlink()
+    (install / "models" / "inkling2-mini-vision" / f"{ARTIFACT}-vision.ninfer").unlink()
     result = launch(install, "1")
     assert result.returncode == 2
-    assert f"bash ./install.sh --model inkling2-mini-vision --dir {install}" in result.stderr
+    assert f"python3 tools/capy_flash/add_vision_inkling.py --dir {install}" in result.stderr
 
     custom = install / "custom.ninfer"
     custom.touch()

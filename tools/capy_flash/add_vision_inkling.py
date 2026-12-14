@@ -56,8 +56,8 @@ def main() -> None:
     parser.add_argument("--dflash2-checkpoint", type=Path, help="existing Inco DFlash2 checkpoint directory")
     parser.add_argument("--verify-only", action="store_true", help="validate the existing artifact without building it")
     args = parser.parse_args()
-    install = args.dir.expanduser().absolute()
-    output = install / "models" / "inkling2-mini" / ARTIFACT
+    model_dir = args.dir.expanduser().absolute() / "models" / "inkling2-mini-vision"
+    output = model_dir / ARTIFACT
 
     try:
         if not args.verify_only:
@@ -66,15 +66,15 @@ def main() -> None:
             for path in (args.checkpoint, args.dflash2_checkpoint):
                 if path is not None and not path.is_dir():
                     raise ValueError(f"checkpoint directory does not exist: {path}")
-            cache = install / "checkpoints"
+            cache = model_dir / "checkpoints"
             base = args.checkpoint or download(BASE, cache / "Inkling-2-Mini")
             draft = args.dflash2_checkpoint or download(
                 DRAFT, cache / "Inkling-2-Mini-DFlash2", revision=DRAFT_REVISION
             )
-            output.parent.mkdir(parents=True, exist_ok=True)
+            model_dir.mkdir(parents=True, exist_ok=True)
             # Validate before making the file visible to the launcher. A hard link publishes it
             # atomically and refuses to replace an artifact published by a concurrent build.
-            with tempfile.TemporaryDirectory(prefix=".inkling2-vision-", dir=output.parent) as temp:
+            with tempfile.TemporaryDirectory(prefix=".inkling2-vision-", dir=model_dir) as temp:
                 staged = Path(temp) / ARTIFACT
                 subprocess.run(
                     [

@@ -45,7 +45,7 @@ NVIDIA or Thinking Machines.
 | Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
 | Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 447 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
-| Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` (text); `--model inkling2-mini-vision` (local build, 45 GB free) |
+| Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` (text) |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
 (Inkling 2 Mini with `--spec auto`, its launcher's default since v0.16.7): 8 prose prompts, 256-token answers,
@@ -122,8 +122,9 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   not fetch, and `--vision`. The Qwen4-35B-A3B artifact includes its tower; its launcher loads it with `--vision
   --vision-device 1 --max-vision-tokens 4096` after the artifact. For the 64 GB edition, `python tools/capy_flash/add_vision.py --text <GSQ-RCO dir> --out
   <dir>` copies that tower into a new artifact beside it (it fetches only the tower's 0.45 GiB). Inkling 2 Mini
-  images use the [locally built vision artifact](docs/serving/capy-flash.md#build-inkling-2-mini-with-vision);
-  `NINFER_VISION=1` or `--vision` in the launcher selects it and enables images,
+  supports images after you build the [vision artifact](docs/serving/capy-flash.md#build-inkling-2-mini-with-vision)
+  with `python3 tools/capy_flash/add_vision_inkling.py` from a source checkout. `NINFER_VISION=1` or `--vision`
+  in the same launcher selects it,
   and the launcher then reserves 196,608 tokens of context unless `NINFER_MAX_CONTEXT` says otherwise.
 - **Keep it running.** `ninfer-serve` exits with status 2 when the Engine fails, so run it under a supervisor that
   restarts it: a systemd unit and a llama-swap entry are in [examples/serving](examples/serving).
@@ -298,10 +299,9 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   on the CPU). Linux; the Windows and MSVC builds of this code are not verified.
 - **Weights:** `install.sh --model inkling2-mini` downloads the release and the text-only
   [`Feyd89/Inkling-2-Mini-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Inkling-2-Mini-NVFP4-capy-flash) artifact
-  (20.3 GB, with the fine-tuned DSpark and Inco DFlash2 drafters). To serve images, run
-  `bash ./install.sh --model inkling2-mini-vision` from the source checkout. The
-  [vision build guide](docs/serving/capy-flash.md#build-inkling-2-mini-with-vision) lists prerequisites, disk space,
-  and launch commands. The separate 20.97 GB artifact uses the official checkpoint's DSpark weights.
+  (20.3 GB, with the fine-tuned DSpark and Inco DFlash2 drafters). The optional
+  [vision build](docs/serving/capy-flash.md#build-inkling-2-mini-with-vision) uses the official checkpoint’s DSpark
+  weights. See [weight conversion](docs/weight-conversion.md#start-with-an-official-recipe) for the underlying commands.
   `--components text,mtp` keeps the DSpark drafter only (19.7 GB: revision
   [`7c6104e`](https://huggingface.co/Feyd89/Inkling-2-Mini-NVFP4-capy-flash/tree/7c6104e983567bf4078f64c5b6bb3bbbb3531499)
   of that repository), the default `text` none (19.0 GB); the launcher serves all three.

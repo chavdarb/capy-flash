@@ -133,9 +133,10 @@ keeps both drafters, which `--spec auto` (the launcher's default) needs. The pub
 fine-tuned DSpark drafter in place of the checkpoint's `mtp.safetensors`. Adding `vision` locally keeps the
 checkpoint's own DSpark weights. The text component alone
 converts on the CPU in a minute or less (1 GB of RAM) into 19.0 GB; with the DSpark drafter the artifact is 19.7 GB,
-with both drafters 20.3 GB, with the tower and both drafters 20.97 GB. Use the
-[vision installer](serving/capy-flash.md#build-inkling-2-mini-with-vision) to build the standard installed artifact,
-or run the underlying conversion directly for a custom path. The base checkpoint takes 20.2 GB:
+with both drafters 20.3 GB, with the tower and both drafters 20.97 GB. From the source checkout,
+`python3 tools/capy_flash/add_vision_inkling.py` runs the following conversion for the
+[standard vision path](serving/capy-flash.md#build-inkling-2-mini-with-vision). Pass `--checkpoint` or
+`--dflash2-checkpoint` to reuse local checkpoints. The base checkpoint takes 20.2 GB:
 
 ```bash
 hf download thinkingmachines/Inkling-2-Mini --local-dir /path/to/Inkling-2-Mini

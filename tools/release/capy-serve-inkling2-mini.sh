@@ -67,9 +67,9 @@ done
 if [ -z "$artifact" ]; then
   artifact=$install/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer
   if [ "$images_on" = 1 ]; then
-    artifact=${artifact%.ninfer}-vision.ninfer
+    artifact=$install/models/inkling2-mini-vision/capy-flash-inkling2-mini-nvfp4-vision.ninfer
     if [ ! -f "$artifact" ]; then
-      printf '%s: missing vision artifact %s\nBuild it from the capy-flash checkout:\n  bash ./install.sh --model inkling2-mini-vision --dir %q\n' \
+      printf '%s: missing vision artifact %s\nBuild it from the capy-flash checkout:\n  python3 tools/capy_flash/add_vision_inkling.py --dir %q\n' \
         "$0" "$artifact" "$install" >&2
       exit 2
     fi
