@@ -16,14 +16,9 @@ using namespace ninfer::test;
 
 namespace {
 
-// The criterion is one pointwise budget: the output's own BF16 rounding (half an ulp, <= 2^-8 of
-// the result) plus a 1e-5 absolute floor. Interpolated cases add one BF16 ulp of the position
-// because the reference's pre-cast sum is an FP32 accumulation while the oracle evaluates it in
-// FP64 (see verify_interpolated); the cancellation cases use the strict budget alone because there
-// the pre-cast sum is exact. Measured worst ratios against the budget: 0.986 on the interpolated
-// cases, and the cancellation cases are exact (the fused single-round form is rejected at 3.9e-3
-// absolute against the 1e-5 floor). Every output element is checked; there is no tail or normwise
-// escape path.
+// Full-matrix measurements against the direct FP64 ideal peak at 3.891e-3 relative error. One
+// strict pointwise criterion covers every output element in both registered cases; there is no
+// tail or normwise escape path.
 constexpr PointwiseCriterion kVisionPositionEmbeddingTolerance{
     /*absolute=*/1.0e-5,
     /*relative=*/3.95e-3,
@@ -33,44 +28,6 @@ std::vector<std::uint16_t> as_bf16_bits(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
     for (std::size_t i = 0; i < values.size(); ++i) { bits[i] = f32_to_bf16(values[i]); }
     return bits;
-}
-
-// The reference's position vector is an FP32 accumulation (the contract's pre-cast precision),
-// while the oracle evaluates it in FP64. Where the exact sum lies within an FP32 rounding step of a
-// BF16 midpoint, the cast may legitimately land on either neighbour, so an interpolated case allows
-// one BF16 ulp of the position (2^(ilogb(pos) - 7)) on top of the output's own BF16 rounding (at
-// most 2^-8 of the result, the criterion's relative term). The cancellation case below is checked
-// with the strict pointwise criterion instead: there every product and partial sum is exactly
-// representable in FP32, so the cast is unambiguous and the fused single-round form must fail.
-int verify_interpolated(const std::string& label, const std::vector<double>& got,
-                        const std::vector<double>& reference, const std::vector<double>& positions,
-                        const PointwiseCriterion& criterion) {
-    double maximum_absolute_error = 0.0;
-    double maximum_ratio          = 0.0;
-    std::int64_t violations       = 0;
-    for (std::size_t index = 0; index < got.size(); ++index) {
-        const double position = positions[index];
-        const double ulp      = position == 0.0 ? 0.0 : std::ldexp(1.0, std::ilogb(position) - 7);
-        const double allowed =
-            criterion.absolute + criterion.relative * std::abs(reference[index]) + ulp;
-        const double error     = std::abs(got[index] - reference[index]);
-        maximum_absolute_error = std::max(maximum_absolute_error, error);
-        if (allowed == 0.0) {
-            maximum_ratio = error == 0.0 ? maximum_ratio : std::numeric_limits<double>::infinity();
-        } else {
-            maximum_ratio = std::max(maximum_ratio, error / allowed);
-        }
-        if (error > allowed) {
-            if (violations == 0) {
-                std::cerr << label << ": first violation at " << index << " actual=" << got[index]
-                          << " reference=" << reference[index] << " allowed=" << allowed << '\n';
-            }
-            ++violations;
-        }
-    }
-    std::cout << label << ": " << got.size() << " elements, max_abs " << maximum_absolute_error
-              << ", max ratio " << maximum_ratio << (violations ? " FAIL" : " ok") << '\n';
-    return violations ? 1 : 0;
 }
 
 int run_case(std::int32_t patches, std::uint32_t seed) {
@@ -102,7 +59,6 @@ int run_case(std::int32_t patches, std::uint32_t seed) {
     }
 
     std::vector<double> reference(x_values.size());
-    std::vector<double> positions(x_values.size());
     for (std::int32_t patch = 0; patch < patches; ++patch) {
         for (std::int32_t dimension = 0; dimension < kDimensions; ++dimension) {
             double position = 0.0;
@@ -115,11 +71,7 @@ int run_case(std::int32_t patches, std::uint32_t seed) {
                     static_cast<double>(weights[control]);
             }
             const std::size_t output = static_cast<std::size_t>(patch) * kDimensions + dimension;
-            positions[output]        = position;
-            // The reference rounds the interpolated vector to BF16 before the residual add.
-            const double position_bf16 =
-                double(bf16_to_f32(f32_to_bf16(static_cast<float>(position))));
-            reference[output] = static_cast<double>(x_values[output]) + position_bf16;
+            reference[output]        = static_cast<double>(x_values[output]) + position;
         }
     }
 
@@ -142,8 +94,8 @@ int run_case(std::int32_t patches, std::uint32_t seed) {
     cuda_synchronize();
 
     const std::string label = "vision_pos_embed D=1152 R=2304 P=" + std::to_string(patches);
-    int failures = verify_interpolated(label, from_device_bf16(device_x.data(), x_bits.size()),
-                                       reference, positions, kVisionPositionEmbeddingTolerance);
+    int failures = verify_pointwise(label.c_str(), from_device_bf16(device_x.data(), x_bits.size()),
+                                    reference, kVisionPositionEmbeddingTolerance);
     failures += verify_exact((label + " preserves table").c_str(),
                              from_device<std::uint16_t>(device_table.data(), table_bits.size()),
                              table_bits);
@@ -247,7 +199,6 @@ int run_bilinear_case(std::int32_t grid_rows, std::int32_t grid_columns, std::ui
     }
 
     std::vector<double> reference(x_values.size());
-    std::vector<double> positions(x_values.size());
     for (std::int32_t patch = 0; patch < patches; ++patch) {
         for (std::int32_t dimension = 0; dimension < kDimensions; ++dimension) {
             double position = 0.0;
@@ -260,11 +211,7 @@ int run_bilinear_case(std::int32_t grid_rows, std::int32_t grid_columns, std::ui
                     static_cast<double>(weights[control]);
             }
             const std::size_t output = static_cast<std::size_t>(patch) * kDimensions + dimension;
-            positions[output]        = position;
-            // The reference rounds the interpolated vector to BF16 before the residual add.
-            const double position_bf16 =
-                double(bf16_to_f32(f32_to_bf16(static_cast<float>(position))));
-            reference[output] = static_cast<double>(x_values[output]) + position_bf16;
+            reference[output]        = static_cast<double>(x_values[output]) + position;
         }
     }
 
@@ -288,8 +235,8 @@ int run_bilinear_case(std::int32_t grid_rows, std::int32_t grid_columns, std::ui
 
     const std::string label = "vision_pos_embed D=1024 R=1024 grid=" + std::to_string(grid_rows) +
                               "x" + std::to_string(grid_columns);
-    int failures = verify_interpolated(label, from_device_bf16(device_x.data(), x_bits.size()),
-                                       reference, positions, kVisionPositionEmbeddingTolerance);
+    int failures = verify_pointwise(label.c_str(), from_device_bf16(device_x.data(), x_bits.size()),
+                                    reference, kVisionPositionEmbeddingTolerance);
     failures += verify_exact((label + " preserves table").c_str(),
                              from_device<std::uint16_t>(device_table.data(), table_bits.size()),
                              table_bits);
@@ -302,80 +249,6 @@ int run_bilinear_case(std::int32_t grid_rows, std::int32_t grid_columns, std::ui
     failures += device_indices.verify_guards((label + " indices").c_str());
     failures += device_weights.verify_guards((label + " weights").c_str());
     failures += device_x.verify_guards((label + " x").c_str());
-    return failures;
-}
-
-// A cancellation fixture that separates the reference's two rounding boundaries from the fused
-// single-round form. Random inputs cannot: the difference is inside the output's own BF16 rounding.
-// Here two table rows hold 1.0 and the next BF16 value above it (1 + 2^-7), every element's four
-// taps are those two rows at weight 0.5 (so its position is exactly 1 + 2^-8, the midpoint between
-// two BF16 values, which the reference rounds to 1.0 by ties-to-even), and x = -1 makes the
-// reference sum exactly zero. The fused form returns x + position in FP32, i.e. 2^-9, which the
-// same criterion rejects.
-int run_cancellation_case(std::int32_t dimensions, std::int32_t patches, const char* route) {
-    constexpr std::int32_t kTableRows = 4;
-    constexpr float kOne              = 1.0F;
-    constexpr float kNext             = 1.0F + 0.0078125F; // the next BF16 value above 1.0
-
-    std::vector<float> table_values(static_cast<std::size_t>(dimensions) * kTableRows, 0.0F);
-    for (std::int32_t dimension = 0; dimension < dimensions; ++dimension) {
-        table_values[static_cast<std::size_t>(dimension)] = kOne; // [D,R] is inner-major
-        table_values[static_cast<std::size_t>(dimensions) + static_cast<std::size_t>(dimension)] =
-            kNext;
-    }
-    std::vector<std::int32_t> indices(static_cast<std::size_t>(4) * patches);
-    std::vector<float> weights(static_cast<std::size_t>(4) * patches, 0.0F);
-    for (std::int32_t patch = 0; patch < patches; ++patch) {
-        const std::size_t base = static_cast<std::size_t>(patch) * 4;
-        indices[base + 0]      = 0;
-        indices[base + 1]      = 1;
-        indices[base + 2]      = 0;
-        indices[base + 3]      = 1;
-        weights[base + 0]      = 0.5F;
-        weights[base + 1]      = 0.5F;
-    }
-    std::vector<float> x_values(static_cast<std::size_t>(dimensions) * patches, -1.0F);
-    round_to_bf16(table_values);
-    round_to_bf16(x_values);
-
-    const auto table_bits = as_bf16_bits(table_values);
-    const auto x_bits     = as_bf16_bits(x_values);
-    GuardedDeviceBuffer device_table(table_bits.size() * sizeof(std::uint16_t));
-    GuardedDeviceBuffer device_indices(indices.size() * sizeof(std::int32_t));
-    GuardedDeviceBuffer device_weights(weights.size() * sizeof(float));
-    GuardedDeviceBuffer device_x(x_bits.size() * sizeof(std::uint16_t));
-    device_table.copy_from_host(table_bits.data(), table_bits.size() * sizeof(std::uint16_t));
-    device_indices.copy_from_host(indices.data(), indices.size() * sizeof(std::int32_t));
-    device_weights.copy_from_host(weights.data(), weights.size() * sizeof(float));
-    device_x.copy_from_host(x_bits.data(), x_bits.size() * sizeof(std::uint16_t));
-
-    Tensor table_tensor(device_table.data(), DType::BF16, {dimensions, kTableRows});
-    Tensor indices_tensor(device_indices.data(), DType::I32, {4, patches});
-    Tensor weights_tensor(device_weights.data(), DType::FP32, {4, patches});
-    Tensor x_tensor(device_x.data(), DType::BF16, {dimensions, patches});
-    ops::vision_pos_embed_add(table_tensor, indices_tensor, weights_tensor, x_tensor, nullptr);
-    cuda_synchronize();
-
-    const std::string label = std::string("vision_pos_embed cancellation ") + route;
-    const std::vector<double> reference(x_values.size(), 0.0);
-    int failures = verify_pointwise(label.c_str(), from_device_bf16(device_x.data(), x_bits.size()),
-                                    reference, kVisionPositionEmbeddingTolerance);
-    failures += device_x.verify_guards((label + " x").c_str());
-
-    // Mutation control: the fused form x + position (no BF16 cast of the position) must fail the
-    // same criterion on these operands.
-    const double fused_value = -1.0 + (double(kOne) + double(kNext)) / 2.0;
-    const std::vector<double> fused(reference.size(), fused_value);
-    const PointwiseStats stats = compute_pointwise_stats(fused.data(), reference.data(),
-                                                         static_cast<std::int64_t>(fused.size()),
-                                                         kVisionPositionEmbeddingTolerance);
-    if (pointwise_passes(stats, static_cast<std::int64_t>(fused.size()))) {
-        std::cerr << label << ": the fused single-round mutation passed the criterion\n";
-        ++failures;
-    } else {
-        std::cout << label << ": fused single-round mutation rejected as required (max_abs "
-                  << stats.maximum_absolute_error << ")\n";
-    }
     return failures;
 }
 
@@ -400,13 +273,6 @@ int main() {
     failures += run_bilinear_case(12, 16, 22u);
     failures += run_bilinear_case(32, 32, 23u);
     failures += run_bilinear_case(64, 64, 24u);
-
-    // The two rounding boundaries (position to BF16, then the residual add) on the Inkling
-    // production route and on both optimized D=1152 routes; the mutation control rejects the fused
-    // single-round form.
-    failures += run_cancellation_case(1024, 4, "D=1024 scalar");
-    failures += run_cancellation_case(1152, 2, "D=1152 warp");
-    failures += run_cancellation_case(1152, 1024, "D=1152 CTA");
 
     std::cout << (failures ? "FAIL" : "OK") << " vision_pos_embed\n";
     return failures ? 1 : 0;

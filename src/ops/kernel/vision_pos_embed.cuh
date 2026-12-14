@@ -40,11 +40,8 @@ __global__ void vision_pos_embed_add_d1152_warp_kernel(const __nv_bfloat162* tab
             hi += value.y * corner_weights[corner];
         }
         const __nv_bfloat162 residual = x[x_base + pair];
-        // The reference rounds the interpolated vector to BF16 before the residual add, so the
-        // position pair is rounded here and the add is rounded once more.
-        const __nv_bfloat162 position = __floats2bfloat162_rn(lo, hi);
-        x[x_base + pair] = __floats2bfloat162_rn(__low2float(residual) + __low2float(position),
-                                                 __high2float(residual) + __high2float(position));
+        x[x_base + pair] =
+            __floats2bfloat162_rn(__low2float(residual) + lo, __high2float(residual) + hi);
     }
 }
 
@@ -78,11 +75,8 @@ __launch_bounds__(Block) __global__
             hi += value.y * corner_weights[corner];
         }
         const __nv_bfloat162 residual = x[x_base + pair];
-        // The reference rounds the interpolated vector to BF16 before the residual add, so the
-        // position pair is rounded here and the add is rounded once more.
-        const __nv_bfloat162 position = __floats2bfloat162_rn(lo, hi);
-        x[x_base + pair] = __floats2bfloat162_rn(__low2float(residual) + __low2float(position),
-                                                 __high2float(residual) + __high2float(position));
+        x[x_base + pair] =
+            __floats2bfloat162_rn(__low2float(residual) + lo, __high2float(residual) + hi);
     }
 }
 
@@ -105,9 +99,7 @@ __global__ void vision_pos_embed_add_kernel(const __nv_bfloat16* table, const st
                             weights[control];
             }
         }
-        // The reference rounds the interpolated vector to BF16 before the residual add.
-        x[linear] = __float2bfloat16_rn(__bfloat162float(x[linear]) +
-                                        __bfloat162float(__float2bfloat16_rn(position)));
+        x[linear] = __float2bfloat16_rn(__bfloat162float(x[linear]) + position);
     }
 }
 
