@@ -24,4 +24,6 @@ mkdir -p "$OUT"
   "$PY" -B "$ROOT/tools/ref_ink/synthetic.py" --source "$SRC" --out "$OUT/$NAME" --seed 1234
 (cd "$ROOT" && "$PY" -B -m tools.convert --model "$OUT/$NAME" --recipe inkling2_mini \
    --components text,vision --device cpu --name "capy-flash-$NAME" --out "$OUT/$NAME.ninfer")
+# The text-path tests read the reference ids as tokens.txt beside the artifact.
+cp "$OUT/$NAME/tokens.txt" "$OUT/tokens.txt"
 echo "export NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT=$OUT/$NAME.ninfer"

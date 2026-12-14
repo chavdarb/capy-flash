@@ -237,6 +237,7 @@ public:
         // alone (program/vision_prefill.h; the qwen startup layout of the same family). They are
         // never part of the forward work arena: the session writes the handoff outside the text
         // arenas, and the splice reads it in stream order.
+        vision_.resize(lanes_);
         if (layout_.vision) {
             const int vr                  = layout_.vision_rank;
             const exec::Parameters& tower = *parameters_[at(vr)];
@@ -257,7 +258,6 @@ public:
                     static_cast<std::size_t>(layout_.vision_max_merged) * 4);
             }
             vision_encoder_.emplace(*execution_.dev[at(vr)], tower.model, *tower.vision);
-            vision_.resize(lanes_);
         }
         for (int r = 0; r < tp_; ++r) {
             const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
