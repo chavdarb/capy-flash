@@ -24,8 +24,8 @@ cap-as-reject, processor-config cross-check; PNG/WebP payloads bit-exact vs gold
 fixture), M6 tower forward + name-complete loader binding + splice hook (encoder stage-parity and
 splice tests registered behind artifact env gates, 77-skip; a zlib npz reader qualifies all 103
 goldens on cpu), M7 program integration (session + admission + prefill splice wiring, both TP2
-handoffs, a generated `NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT`; delivered, verification in
-progress) and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
+handoffs, a generated `NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT`; committed `7298e163`+`7b84e5d6`,
+CPU-verified 88/88, review in flight) and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
 D=64 profiles with named kernel-pending throws) plus their qualification suites; each step was
 reviewed by a separate reviewer (all Critical/Important findings fixed). An **independent review**
 (2026-12-14) of the plan against the issue and the code raised two release blockers now reconciled in
@@ -75,6 +75,36 @@ cmake -S . -B build -DNINFER_TEST_INKLING2_VISION_ARTIFACT=/data/models/artifact
 Nothing above is load- or generation-verified: the artifact was validated at the manifest level only
 (both GPUs remain pinned by the resident server). M10's real-checkpoint parity and the drafter
 matrix are therefore runnable but unverified.
+
+## GPU window queue (GPUs free, root partition free)
+
+Ordered; plan §6 carries the commands and acceptance criteria. No step below needs a download: the
+checkpoint, tower mirror, DFlash2 drafter, real artifact and synthetic artifact are in the Assets
+table above and must be used by explicit path.
+
+**Ground rules.** No `hf download`/`snapshot_download`/package installs; no reconversion unless a
+manifest check fails. `TMPDIR=/data/tmp`; `/tmp` stays small. Builds `-j 12` only while no model is
+loaded; `-j 4` beside a 19.5 GB model. GPU tests run serially (`ctest -j1`, `RESOURCE_LOCK
+ninfer_gpu_memory`); one model and one tower at a time; one uninterrupted block.
+
+1. **Numerics fixes**, then their GPU qualification: `linear` bias operand (FP32 accumulator, one
+   cast) + cancellation fixture; tower rewire; D=64 packed attention to the pinned BF16-exponential
+   form; D=64 axial rope kernel; delete the "kernel pending" couplings. Gates: rope /
+   softmax_attention / scaled_residual_add / vision_pos_embed / linear_bias suites.
+2. **M6 encoder parity** on the real artifact: 12 stages ≤ 2e-3 rel, merged ≤ 1.2801e-2; record
+   per-stage numbers (embed and attn are the sensitive stages).
+3. **Splice + M7 session e2e**: synthetic splice; session on the real artifact at `--vision-device`
+   1 and 0 (straddle, payload release, both-rank rows); fold the M7 review findings.
+4. **M7b image-aware prefix identity**: digest+grid+span in request and resident identity; frontiers
+   inside image runs refused; unchanged hit == cold run, same-grid replacement misses; until then
+   image-bearing prompts are not reuse-eligible.
+5. **M8 serving**: guard removal; options-driven decode Policy; D7 startup refusal > 4096;
+   OpenAI/Anthropic images, streaming, tools+images; `count_tokens` expansion parity; docs wording;
+   schema tests with the code.
+6. **M10 gates**: text bit-identical with Vision off and on; real-checkpoint greedy parity vs
+   pinned Transformers; drafter matrix (`mtp`, `dflash2`, `auto`, LoopCD, thinking, tools, resumed)
+   at tp1 and both TP2 placements; measurements; AGENTS classification and report.
+7. **M9 docs/packaging**.
 
 ## Milestones
 

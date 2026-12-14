@@ -288,7 +288,7 @@ inside an image run, and re-enables the skip only on a full match.
 | **M4** | New/extended Ops: `scaled_residual_add`; axial rope D64; packed attention D=64 (pinned BF16-exponential form, §2.6); posemb add; `linear` **optional bias operand** (bias in the FP32 accumulator, one output round) | §2.6 | `tests/ops/test_scaled_residual_add` FP64 oracle incl. double-round boundary; `test_rope_vision_axial` incl. CLS identity; `test_packed_attention_d64` vs dense reference at segment {5, 1+4, 1+P odd, big, golden 145, accepted maximum 16,385}, incl. per-image batching and a fixture separating FP32 probabilities from BF16 unnormalized exponentials; `test_linear_bias` cancellation case distinguishing one round from two at the real projection shapes; `test_vision_pos_embed_1024` bit-parity vs generic path; linear-shape dispatch registration parity vs reference route | all ops qualified per op-development.md; a fast route is chosen only with a fixture that discriminates its rounding form |
 | **M5** | Host image path: decode (house FFmpeg primitive; magic-byte gate PNG/JPEG/WebP, others refused by name) → 40-px tile policy (M0-resolved: NO interpolation resize; ceil grid, bottom/right −1-level pre-norm pad, implemented in M3) → fused norm `RN32((v−127.5)/127.5)` → [P_sub,1200] payload; cap = reject (D7); the stored `processor_config.json` fields (image token, pipeline flags, mean/std/rescale, tile size, emitted patch/merge/temporal equality) are cross-checked against `VisionConfig` here (the converter does not) | `frontend/image.{h,cpp}` (decode gate + caps + config cross-check) on `frontend/processor.{h,cpp}` (M3 payload core) | `tests/models/inkling2/test_inkling2_vision_image.cpp` (`cpu`): PNG/lossless-WebP payloads **bit-exact** vs M0 goldens incl. the odd fixture; cap error; JPEG smoke; processor-config refusals | one-rounded norm matches HF (`rescale_and_normalize` fused); alpha matches HF's own byte route (checkerboard only in the harness route, disclosed) |
 | **M6** | Tower forward (device) + splice wired per the resolved fact (M0: embed → norm → scatter; visual embeddings **bypass** `embed_norm`): `Forward::embed` (`visit.h:293`); the loader binds **every** `vision/` binding (name set derived from `VisionConfig`, 422 for the released tower; missing AND unexpected refused); every biased projection routes through the fused-bias `linear` (§2.2), `add_bias` only for the CLS row | `execution/vision.{h,cpp}`, `vision_parameters.{h,cpp}`, `load/vision.cpp`, `forward/visit.h` | `test_inkling2_vision_encoder` vs the M0 stage goldens read through the zlib npz reader (cpu-qualified): **semantics gate** — 12 stages within 2e-3 rel, well below the eager/SDPA separation; **accuracy bound** — merged `rel ≤ 1.25·rel(bf16 vs fp64)` = 1.2801e-2, which alone does NOT gate semantics; `test_inkling2_vision_splice` on synthetic: columns at indices exactly the merged block, others bit-identical | committed, compiling, 77-skipped without artifacts; expected red on GPU until the D=64 rope/attention kernels land and the two-round bias chain is replaced; wrong splice cannot pass; eager attention and the FP32-probability form fail the stage gate |
-| **M7** | Program integration: use-spans, admission control build, session lazy encode, TP2 handoff, `PrefillWork{vision_items,vision_patches}` accounting, payload release; image-bearing prompts are not reuse-eligible until M7b | `program/*`, `transactions/materialization.cpp` | synthetic-artifact integration: single request with image; determinism across runs; `--max-concurrency 2..16` with image-bearing prompts (`--no-prefix-reuse`); tp2 handoff test on **both** `--vision-device` placements; production-path run at the accepted maximum (2560×2560, 16,385 attention rows) | scheduler cost features exact; no token-only skip can cross an image run; the text route passes `nullptr` exactly |
+| **M7** | Program integration: use-spans, admission control build, session lazy encode, TP2 handoff, `PrefillWork{vision_items,vision_patches}` accounting, payload release; image-bearing prompts are not reuse-eligible until M7b | `program/*`, `transactions/materialization.cpp` | synthetic-artifact integration: single request with image; determinism across runs; `--max-concurrency 2..16` with image-bearing prompts (`--no-prefix-reuse`); tp2 handoff test on **both** `--vision-device` placements; production-path run at the accepted maximum (2560×2560, 16,385 attention rows) | scheduler cost features exact; the text route passes `nullptr` exactly; image prompts stay non-reuse-eligible until M7b |
 | **M7b** | Image-aware prefix identity: request and resident checkpoint identity carry the image content digest (decoded bytes), grid and placeholder span, retained after payload release; reuse frontiers inside image runs refused; the skip is re-enabled only on a full match (unblocks the M7 optimisation) | checkpoint identity (`runtime` + `frontend/prepared_prompt.*`) and `program/*` | unchanged image hits and equals a cold run; same-grid replacement misses and equals a cold run; text-only identities unchanged (bit-identical) | no token-only match can splice another image; editing/replacing an image in one conversation never reuses its state |
 | **M8** | Serving/CLI contract: the `validate_options` --vision guard removed (`instance.cpp`; the config-layer refusal is already gone), OpenAI `image_url` + Anthropic image parts on this model, streaming, multi-image, tools+images, cap/flag errors; `/v1/messages/count_tokens` expands images with the same geometry, limits and placeholder rules as generation; `--max-vision-tokens` > 4096 refused at startup by name (D7); CLI image input | serve/translate, schema tests, docs/serving.md | `test_openai_schema` / `test_anthropic_schema` image cases for `inkling-2-mini`; count_tokens matches Messages input usage on the same multi-image, odd-sized prompt; startup refusal; observable error strings; `ninfer` CLI fixture run | schema tests and serving docs change in the same commit as behavior |
 | **M9** | Docs/packaging: README row + drop "text only" sentence, inkling2-model.md scope table (Not-supported row deleted), weight-conversion guide, launcher, install.sh, model card; `tools/check_docs.py` | docs, install.sh | doc links + `git diff --check`; `check_docs`; recipe doc matches converter flags | one authority updated per contract, no parallel docs |
@@ -347,3 +347,96 @@ Implementation order adopted from the review: correct the reference text (done h
 → attention/bias numerics → D64 tower → prefill/handoffs → image-aware reuse → count_tokens →
 drafters/agent features → public gates → packaging. Until the numerics fixes land, the encoder test
 stays expected red and the `--vision` startup refusal stays in place.
+
+## 6. GPU window execution plan (GPUs free, root partition free)
+
+**Entering the window:** M0–M6 are committed and reviewed; M7 is committed
+(`7298e163`+`7b84e5d6`) and its review is in flight (its Critical/Important findings fold into
+Phase C/D). The only code between today and encoder parity is
+the two D=64 kernels and the two numerics corrections from §5 (R2 bias fusion, R3 attention form).
+Assets are complete; nothing needs downloading.
+
+### 6.1 Assets — use these exact paths, never download
+
+| Asset | Path | Notes |
+|---|---|---|
+| Real checkpoint (Text + `model.visual.*` + tokenizer + template + `processor_config.json`) | `/data/models/inkling-2-mini-weights/` | 19.5 GB shard; mtp in `mtp.safetensors` |
+| Tower-only mirror (oracle fixture, 422 BF16) | `/data/models/inkling-2-mini-vision-encoder/` | plus `native_source/` |
+| DFlash2 drafter | `/data/models/inkling-2-mini-dflash2/` | `incoai/Inkling-2-Mini-DFlash2`, 990 MB |
+| Real 4-component artifact | `/data/models/artifacts/inkling2-mini-real.ninfer` | 20.97 GB; 422-name vision component verified at manifest level |
+| Synthetic image artifact | `out/inkling2-synth-vision.ninfer` | 684 MB; regenerate from `tools/capy_flash/make_test_inkling2_artifact.sh` |
+| Oracle venv / goldens | `/data/venvs/inkvision`, `tests/fixtures/inkling2_vision/` | CPU only |
+
+**No model downloads.** The checkpoint, the tower mirror, the DFash2 drafter and both artifacts are
+already present; subagents must not call `hf download`, `snapshot_download` or `pip install`, and
+must not reconvert unless a manifest check fails — the recorded conversion command is in
+`TODO.md` §Assets. Scratch goes to `TMPDIR=/data/tmp`; `/tmp` stays small; artifact selection is by
+explicit path only (never glob, mtime or "latest").
+
+### 6.2 Wiring (run once, before any GPU test)
+
+```bash
+cmake -S . -B build \
+  -DNINFER_TEST_INKLING2_VISION_ARTIFACT=/data/models/artifacts/inkling2-mini-real.ninfer \
+  -DNINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT=$PWD/out/inkling2-synth-vision.ninfer
+cmake --build build -j 12          # no model loaded while building
+```
+GPU tests run serially (`ctest --test-dir build -j1`) and honour `RESOURCE_LOCK
+ninfer_gpu_memory`; never run two models or two towers at once. One uninterrupted block: the kernel
+loops need continuous access.
+
+### 6.3 Ordered phases
+
+**A. Numerics fixes (host code first, then GPU qualification).**
+1. `ops::linear` optional bias operand: bias added to the FP32 accumulator, single output cast;
+   independent FP64 oracle + a cancellation fixture that separates one round from two at the seven
+   tower shapes (R2: two-round chain measures 2.9e-3, above the stage gate).
+2. `execution/vision.cpp`: the eight biased projections (q/k/v, out, fc1, fc2 per block) use it;
+   `add_bias` stays only for the CLS row.
+3. Packed attention D=64: implement the pinned form (BF16 unnormalized exponentials, FP32
+   denominator and accumulation, BF16 out; §2.6 R3) and remove the throw at
+   `src/ops/softmax_attention/dense/packed/packed_softmax_attention.cpp:91`; add the three-way
+   discriminating fixture (FP32 probs / BF16 normalized probs / BF16 unnormalized exps).
+4. Axial rope D=64: implement and remove the throws at `src/ops/wrapper/rope.cpp:130,151`.
+5. Delete the "kernel pending" couplings and expected-red notes in the encoder/session tests.
+   Gate: `ctest -R 'ninfer_(rope|softmax_attention|scaled_residual_add|vision_pos_embed|linear_bias)_test'`.
+
+**B. M6 encoder parity.** Run `ninfer_inkling2_vision_encoder_test` on the real artifact. Gate: 12
+stages ≤ 2e-3 rel; merged ≤ 1.2801e-2. The sensitive stages are `embed` (~2.3e-3 floor: fp32
+accumulation + one BF16 round) and `attn` (rounding form). Record per-stage numbers; a failing
+stage is diagnosed against the fixture before touching anything else.
+
+**C. Splice + M7 session end-to-end.** `ninfer_inkling2_vision_splice_test` (synthetic artifact) and
+`ninfer_inkling2_vision_session_test` on the real artifact with `--vision-device 1` **and** `0`;
+straddling chunk reuse, payload release, handoff peak, both-rank merged rows. Fold the M7 review's
+findings here.
+
+**D. M7b — image-aware prefix identity** (before images are Engine-reachable). Request and resident
+identity carry the image content digest, grid and placeholder span (retained after payload release);
+reuse frontiers inside image runs refused; the skip re-enabled only on a full match. Until then an
+image-bearing prompt is not reuse-eligible. Tests: unchanged image hits and equals a cold run;
+same-grid replacement misses and equals a cold run; text identities unchanged.
+
+**E. M8 — serving contract.** Remove the `validate_options`/`instance.cpp` `--vision` guard; wire the
+decode Policy from request options (`inspect_image` first, `max_decoded_pixels` ≈
+(tiles(cap)+1)²·tile²); refuse `--max-vision-tokens` > 4096 at startup by name (D7) instead of
+clamping; OpenAI `image_url` + Anthropic image parts, streaming, multi-image, tools+images;
+`/v1/messages/count_tokens` expands images with the same geometry and matches Messages input usage;
+amend `docs/serving/options.md` ("larger media are resized" → cap-as-reject); schema tests change in
+the same commits.
+
+**F. M10 — release gates.**
+- Text path **bit-identical** with the vision component loaded, `--vision` off **and** on (exact
+  compare + `tools/tp2/gate.sh`).
+- Real-checkpoint greedy parity vs pinned Transformers on representative screenshots (short
+  answers; the oracle loads `/data/models/inkling-2-mini-weights` on CPU).
+- Drafter/agent matrix with images: `mtp`, `dflash2`, `auto`, LoopCD, thinking budgets, tools,
+  resumed sessions; `--tp 1` and both TP2 placements.
+- Measured: vision prefill ms per size class (320×240 … 2560×2560), per-card VRAM at 1/16 lanes,
+  context-capacity delta, decode tok/s ABBA vs baseline; classification per AGENTS.md and the
+  report columns (target, hardware, workload, summarized result); any gate that cannot run is
+  reported unverified.
+
+**G. M9 — docs/packaging.** README row + drop "text only", `docs/weight-conversion.md` (vision
+component, four-component artifact, sizes), `docs/maintainer/inkling2-model.md` scope table,
+serving docs, launcher, `install.sh`, model card; `tools/check_docs.py` and `git diff --check`.
