@@ -72,11 +72,21 @@ struct SequencePlanImpl {
 };
 
 // Prefix identity of a token sequence: two independent 64-bit polynomial hashes per frontier.
+// An image item's content digest, grid and placeholder span are mixed into the chain at its run
+// start, so every frontier at or after the run depends on the image content; a text-only prompt's
+// chain carries no image record and is bit-identical to the token-only chain.
 using PrefixDigest                                = std::array<std::uint64_t, 2>;
 inline constexpr std::uint32_t kPrefixIdentityTag = 1;
 
-// digests[f] = digest of tokens[0..f).
+// digests[f] = digest of tokens[0..f), text only.
 [[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens);
+
+// The same chain with every image item mixed in at its run start. Images that start at the
+// prefix's end are mixed into its last frontier, so a checkpoint rebuilt from a resident prefix
+// equals the request plan at that frontier. Throws std::invalid_argument for an item without a
+// content digest or an empty/overlapping/unordered run list.
+[[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens,
+                                                       std::span<const VisionItem> images);
 
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
@@ -219,8 +229,12 @@ private:
         // A Vision request: the prepared prompt's data. The payload of its images is encoded and
         // released through the execution's session, which holds a reference into this value: the
         // lane outlives the session (release_lane drops the session with execution_->release
-        // before the lane resets). Null for a text request.
+        // before the lane resets). Null for a text request or when the reused prefix covers every
+        // image.
         std::optional<PreparedPromptData> media_prompt;
+        // The prompt's image records (digest, grid, span), kept on the lane even when no suffix
+        // image is encoded, so finish() can catalogue the same identity for the next turn.
+        std::vector<VisionItem> vision_images;
         Clock::time_point started;
         Clock::time_point first_token;
     };
@@ -232,6 +246,10 @@ private:
         std::vector<TokenId> tokens;
         std::uint32_t executed = 0;
         std::uint32_t anchor   = 0;
+        // Every image of the resident prompt, in prompt order, with the content digest retained
+        // after payload release: checkpoint() rebuilds the frontier chain from these records and a
+        // reused base is compared against them.
+        std::vector<VisionItem> images;
     };
 
     struct OpenMaterialization {

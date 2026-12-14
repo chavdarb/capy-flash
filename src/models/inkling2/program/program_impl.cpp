@@ -3,6 +3,7 @@
 #include "models/inkling2/frontend/prepared_prompt.h"
 
 #include <algorithm>
+#include <bit>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -34,6 +35,35 @@ void require_unconstrained(runtime::TokenMaskProvider* masks, std::size_t rows) 
     }
 }
 
+constexpr std::uint64_t kVisionDigestDomain = 0x696e6b2d76697369ULL;
+constexpr std::array<std::uint64_t, 2> kDigestPrime{0x100000001b3ULL, 0xff51afd7ed558ccdULL};
+
+void mix_digest(PrefixDigest& digest, std::uint64_t value) noexcept {
+    for (std::size_t lane = 0; lane < digest.size(); ++lane) {
+        const std::uint64_t lane_value =
+            lane == 0 ? value : std::rotl(value ^ 0x9e3779b97f4a7c15ULL, 29);
+        for (std::uint32_t byte = 0; byte < 8; ++byte) {
+            digest[lane] ^= static_cast<std::uint8_t>(lane_value >> (8U * byte));
+            digest[lane] *= kDigestPrime[lane];
+        }
+    }
+}
+
+// An image record enters the chain at its run start: every frontier at or after the run then
+// depends on the content digest, grid and placeholder span, never on the placeholder ids alone.
+void mix_vision_item(PrefixDigest& digest, const VisionItem& item) {
+    if (!item.content_digest) {
+        throw std::invalid_argument("Vision item has no content digest for the prefix identity");
+    }
+    mix_digest(digest, kVisionDigestDomain);
+    mix_digest(digest, static_cast<std::uint32_t>(item.grid.temporal));
+    mix_digest(digest, static_cast<std::uint32_t>(item.grid.height));
+    mix_digest(digest, static_cast<std::uint32_t>(item.grid.width));
+    mix_digest(digest, item.token_begin);
+    mix_digest(digest, item.token_count);
+    for (const std::uint8_t byte : *item.content_digest) { mix_digest(digest, byte); }
+}
+
 } // namespace
 
 ProgramImpl::ProgramImpl(SequencePlanImpl plan, std::unique_ptr<ProgramExecution> execution)
@@ -52,15 +82,48 @@ ProgramImpl::ProgramImpl(SequencePlanImpl plan, std::unique_ptr<ProgramExecution
 }
 
 std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens) {
+    return prefix_digests(tokens, {});
+}
+
+std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens,
+                                         std::span<const VisionItem> images) {
+    std::uint64_t previous_end = 0;
+    for (const VisionItem& item : images) {
+        const std::uint64_t end = static_cast<std::uint64_t>(item.token_begin) + item.token_count;
+        if (item.token_count == 0 || item.token_begin < previous_end) {
+            throw std::invalid_argument("Vision prefix item run is empty or unordered");
+        }
+        previous_end = end;
+    }
+
     std::vector<PrefixDigest> out(tokens.size() + 1U);
     PrefixDigest digest{0x6a09e667f3bcc909ULL, 0xbb67ae8584caa73bULL};
-    out[0] = digest;
+    out[0]                 = digest;
+    std::size_t next_image = 0;
     for (std::size_t i = 0; i < tokens.size(); ++i) {
+        bool mixed = false;
+        while (next_image < images.size() && images[next_image].token_begin == i) {
+            mix_vision_item(digest, images[next_image]);
+            ++next_image;
+            mixed = true;
+        }
+        // The image enters the frontier at the run's start, not only after its first token.
+        if (mixed) { out[i] = digest; }
         const auto token = static_cast<std::uint64_t>(static_cast<std::uint32_t>(tokens[i]));
         digest[0]        = digest[0] * 0x100000001b3ULL + token + 1U;
         digest[1]        = (digest[1] ^ (token + 0x9e3779b97f4a7c15ULL)) * 0xff51afd7ed558ccdULL;
         out[i + 1]       = digest;
     }
+    // A prefix that ends exactly at an image run's start still carries that image at its last
+    // frontier: a checkpoint rebuilt from resident token and image records must produce the same
+    // value as the request plan for the same frontier.
+    bool mixed = false;
+    while (next_image < images.size() && images[next_image].token_begin == tokens.size()) {
+        mix_vision_item(digest, images[next_image]);
+        ++next_image;
+        mixed = true;
+    }
+    if (mixed) { out.back() = digest; }
     return out;
 }
 
@@ -97,12 +160,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
     if (tokens.size() > plan_.layout.capacity) {
         throw std::invalid_argument("prompt exceeds configured context capacity");
     }
-    const PreparedPromptData& prepared = PreparedPromptAccess::view(prompt);
-    // TODO(M7b): an image-bearing prompt is not reuse-eligible (PreparedPromptData::
-    // reuse_eligible) because the identity is token ids only. M7b widens PromptIdentity with the
-    // image content digest, grid and placeholder span (kept after payload release), folds it into
-    // the prefix digests built below and into resident_matches/checkpoint, and re-enables the
-    // skip in vision_uses and the resident resume in inspect_admission for a full image match.
+    const PreparedPromptData& prepared  = PreparedPromptAccess::view(prompt);
     const bool reusable                 = prepared.reuse_eligible();
     auto base                           = std::make_unique<RequestBasePlanImpl>();
     runtime::RequestPlanSummary& out    = base->summary;
@@ -130,12 +188,12 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
     std::span<const VisionUseSpan> uses;
     std::optional<VisionPrefillPlan> root_vision;
     if (base->vision_plan) {
-        root_vision = vision_uses(prepared, base->vision_plan, 0);
+        root_vision = vision_uses(prepared, base->vision_plan, 0, {});
         if (root_vision) { uses = root_vision->uses; }
     }
     out.service_work_quanta = service_work(out, uses);
     base->sampling          = options.sampling;
-    if (reusable) { base->digests = prefix_digests(tokens); }
+    if (reusable) { base->digests = prefix_digests(tokens, prepared.vision_items); }
     return RequestBasePlan(std::move(base));
 }
 
@@ -162,14 +220,17 @@ std::vector<float> ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint3
 }
 
 bool ProgramImpl::resident_matches(const ContinuationHandle& handle) const noexcept {
+    // The generation binds the handle to the resident sequence. The prompt's token prefix and
+    // covered image records are compared by inspect_admission before a base is accepted, so a
+    // stale or differently-imaged base never reaches materialization.
     return resident_ && Access::owner(handle) == this && Access::index(handle) == 0 &&
            Access::epoch(handle) == resident_->generation;
 }
 
 CheckpointSummary ProgramImpl::checkpoint(runtime::CheckpointKind kind, std::uint32_t ordinal,
                                           std::uint32_t frontier) const {
-    const std::vector<PrefixDigest> digests =
-        prefix_digests(std::span<const TokenId>(resident_->tokens).first(frontier));
+    const std::vector<PrefixDigest> digests = prefix_digests(
+        std::span<const TokenId>(resident_->tokens).first(frontier), resident_->images);
     CheckpointSummary out;
     out.ref   = runtime::CheckpointRef{.kind = kind, .frontier = frontier, .ordinal = ordinal};
     out.scope = runtime::CheckpointScope::Private;
@@ -216,7 +277,7 @@ ProgramImpl::inspect_admission(const PreparedPrompt& prompt, const RequestBasePl
         std::pair<std::uint64_t, std::uint64_t> work{};
         if (base.impl_->vision_plan) {
             candidate->vision =
-                vision_uses(PreparedPromptAccess::view(prompt), base.impl_->vision_plan, 0);
+                vision_uses(PreparedPromptAccess::view(prompt), base.impl_->vision_plan, 0, {});
             if (candidate->vision) { uses = candidate->vision->uses; }
             work = vision_prefill_work(PreparedPromptAccess::view(prompt),
                                        plan_.layout.vision_config, uses);
@@ -232,11 +293,10 @@ ProgramImpl::inspect_admission(const PreparedPrompt& prompt, const RequestBasePl
         }
         return AdmissionCandidate(std::move(candidate));
     }
-    // One resident sequence, consumed by the request that continues it.
-    // TODO(M7b): with an image-aware base identity (PreparedPromptData::reuse_eligible) this
-    // refusal narrows to a base whose image content digest, grid and placeholder span all match
-    // the resident's; until then a base carrying a Vision plan never resumes.
-    if (base.impl_->vision_plan) { return std::nullopt; }
+    // One resident sequence, consumed by the request that continues it. A Vision base resumes
+    // only when the token prefix matches and every image run the frontier covers has the same
+    // content digest, grid and placeholder span as the resident's record; otherwise this source is
+    // refused and the Engine falls back to a root admission (never to a token-only splice).
     if (from_shared || retain_source || source == nullptr || !checkpoint ||
         base.impl_->digests.empty() || !resident_matches(*source) || !lane_free) {
         return std::nullopt;
@@ -258,17 +318,21 @@ ProgramImpl::inspect_admission(const PreparedPrompt& prompt, const RequestBasePl
         !std::equal(tokens.begin(), tokens.begin() + frontier, resident_->tokens.begin())) {
         return std::nullopt;
     }
+    if (!vision_prefix_admits(PreparedPromptAccess::view(prompt), resident_->images, frontier)) {
+        return std::nullopt;
+    }
     candidate->summary.reusable_prompt_tokens = frontier;
     candidate->summary.prefix_reuse_path      = kind == AdmissionSource::Endpoint
                                                     ? PrefixReusePath::PrivateEndpoint
                                                     : PrefixReusePath::PrivateLongAnchor;
     // The resume's Vision work: the images whose runs end past the reused prefix. An image fully
-    // inside the prefix was encoded by the resident sequence's own request and is skipped.
+    // inside the prefix was encoded by the resident sequence's own request and is skipped only
+    // after the identity check above proved it is the same image.
     std::span<const VisionUseSpan> uses;
     std::pair<std::uint64_t, std::uint64_t> work{};
     if (base.impl_->vision_plan) {
-        candidate->vision =
-            vision_uses(PreparedPromptAccess::view(prompt), base.impl_->vision_plan, frontier);
+        candidate->vision = vision_uses(PreparedPromptAccess::view(prompt), base.impl_->vision_plan,
+                                        frontier, resident_->images);
         if (candidate->vision) { uses = candidate->vision->uses; }
         work = vision_prefill_work(PreparedPromptAccess::view(prompt), plan_.layout.vision_config,
                                    uses);
@@ -450,6 +514,9 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
     lane.summary       = plan.summary;
     lane.sampling      = plan.sampling;
     lane.kv_pages      = kv_pages;
+    // The prompt's image records are part of the lane's identity even when the suffix encodes no
+    // image (a resume whose prefix already covers them), so finish() catalogues the same records.
+    lane.vision_images = PreparedPromptAccess::view(open.prompt).vision_items;
     if (const std::uint32_t K = execution_->draft_tokens(); K > 0) {
         lane.speculative =
             SpeculativeStats{.backend               = plan_.layout.draft_backend,
@@ -901,7 +968,8 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
             resident_      = Resident{.generation = next_generation_++,
                                       .tokens     = lane->tokens,
                                       .executed   = lane->executed,
-                                      .anchor     = lane->anchor};
+                                      .anchor     = lane->anchor,
+                                      .images     = lane->vision_images};
             result.summary = resident_summary();
             result.continuation.emplace(Access::make_continuation(this, 0, resident_->generation));
             result.disposition = runtime::FinishDisposition::Catalogued;

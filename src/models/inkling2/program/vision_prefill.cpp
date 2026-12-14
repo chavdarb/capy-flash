@@ -154,9 +154,30 @@ VisionPromptPlan plan_prompt_vision(const PreparedPromptData& prompt, const Visi
     };
 }
 
+bool vision_prefix_admits(const PreparedPromptData& prompt,
+                          std::span<const VisionItem> resident_images,
+                          std::uint32_t frontier) noexcept {
+    std::size_t index = 0;
+    for (const VisionItem& item : prompt.vision_items) {
+        const std::uint64_t end = static_cast<std::uint64_t>(item.token_begin) + item.token_count;
+        if (end > frontier) {
+            // The frontier ends inside this run: its prefix columns would be fixed by the
+            // resident while the suffix must re-encode the whole image. No base can express that.
+            return item.token_begin >= frontier;
+        }
+        if (index >= resident_images.size() ||
+            !same_vision_identity(item, resident_images[index])) {
+            return false;
+        }
+        ++index;
+    }
+    return true;
+}
+
 std::optional<VisionPrefillPlan> vision_uses(const PreparedPromptData& prompt,
                                              std::shared_ptr<const VisionPromptPlan> prompt_plan,
-                                             std::uint32_t reuse_base) {
+                                             std::uint32_t reuse_base,
+                                             std::span<const VisionItem> resident_images) {
     if (!prompt_plan || prompt_plan->plan.items.empty()) { return std::nullopt; }
     if (prompt.vision_items.size() != prompt_plan->plan.items.size()) {
         throw std::invalid_argument("Vision plan does not describe the prepared prompt's items");
@@ -172,22 +193,20 @@ std::optional<VisionPrefillPlan> vision_uses(const PreparedPromptData& prompt,
         if (begin >= end || begin < previous_end) {
             throw std::invalid_argument("Vision suffix item spans are invalid or unordered");
         }
-        // TODO(M7b): image-aware reuse identity. PromptIdentity gains the image content digest,
-        // grid and placeholder span (retained after payload release); plan_request folds it into
-        // the prefix digests; resident_matches/checkpoint compare it; inspect_admission's
-        // vision_plan refusal and the covered-run refusal below then narrow to a full image
-        // match. What a frontier strictly inside a run may do is M7b's decision too. Today the
-        // two cases are refused: a covered run without an image identity, and the inside-run
-        // frontier by name.
         if (end <= reuse_base) {
-            // The resident prefix covers this image, but token ids are not an identity: two
-            // images on the same tile grid share the placeholder run, so the resident state may
-            // hold another image. Never skip on token equality alone.
-            return std::nullopt;
+            // The resident prefix covers this image: it may be skipped only for the same image.
+            // Admission refuses a base whose covered records differ, so a mismatch here is an
+            // invariant violation, never a reason to splice the resident columns.
+            if (i >= resident_images.size() || !same_vision_identity(item, resident_images[i])) {
+                throw std::logic_error(
+                    "Vision reuse covers an image whose identity does not match the resident");
+            }
+            previous_end = end;
+            continue;
         }
         if (begin < reuse_base) {
             // The frontier falls strictly inside this image: the prefix fixed part of its run's
-            // columns from a state whose image identity is not known. Refused by name until M7b.
+            // columns from a state whose image cannot be replaced. Refused by name.
             throw std::invalid_argument(
                 "Vision reuse frontier falls inside an image placeholder run");
         }

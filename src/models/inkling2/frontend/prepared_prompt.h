@@ -1,11 +1,14 @@
 #pragma once
 
+#include "models/inkling2/frontend/digest.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/frontend/prompt_layout.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,6 +36,9 @@ struct PreparedMediaPayload {
     }
 };
 
+// The content identity of one image, retained by VisionItem after its host payload is released.
+using VisionContentDigest = frontend::Sha256Digest;
+
 // One image of a prepared prompt: the processor's grid and the placeholder run its merged vectors
 // replace, in prompt order (frontend::image_token_runs over the encoded prompt). The packed payload
 // row ranges follow from the grids (program/vision_control.cpp checks them).
@@ -40,7 +46,23 @@ struct VisionItem {
     frontend::VisionGrid grid;
     std::uint32_t token_begin = 0; // the run's first prompt token
     std::uint32_t token_count = 0; // the run's length: the grid's merged token count
+    // SHA-256 of the canonical BF16 patch bytes plus the grid and span
+    // (frontend::vision_content_digest). Absent until the request front end seals it from the
+    // payload; it stays valid after release_all_media_payloads() because it is part of the item,
+    // not of the payload.
+    std::optional<VisionContentDigest> content_digest;
 };
+
+// Whether two items describe the same image output: digest, grid and placeholder span all agree.
+// A missing digest never matches.
+[[nodiscard]] inline bool same_vision_identity(const VisionItem& left,
+                                               const VisionItem& right) noexcept {
+    return left.content_digest && right.content_digest &&
+           *left.content_digest == *right.content_digest &&
+           left.grid.temporal == right.grid.temporal && left.grid.height == right.grid.height &&
+           left.grid.width == right.grid.width && left.token_begin == right.token_begin &&
+           left.token_count == right.token_count;
+}
 
 struct PrepareStats {
     double seconds          = 0.0;
@@ -73,18 +95,25 @@ struct PreparedPromptData {
 
     [[nodiscard]] bool has_media() const noexcept { return !vision_items.empty(); }
 
-    // Whether this prompt may seed or match a reusable prefix. An image-bearing prompt is not
-    // reuse-eligible until M7b widens the identity: the frontier digests compare token ids only,
-    // and two different images on the same tile grid share exactly the same placeholder run, so a
-    // resident state computed from another image would be substituted for this one. The prefix
-    // and its checkpoints stay sound for text prompts (this predicate is the `identity.reusable`
-    // contract of program/planning); the M7b identity carries the image content digest, grid and
-    // placeholder span, retained after payload release, in PromptIdentity, the digests
-    // plan_request stores, resident_matches/checkpoint, and the skip in vision_uses.
-    [[nodiscard]] bool reuse_eligible() const noexcept { return identity.reusable && !has_media(); }
+    // Whether this prompt may seed or match a reusable prefix. Text prompts keep the identity's own
+    // answer. An image-bearing prompt is eligible only when every image carries its content
+    // digest: the prefix identity then compares token ids and image content (the frontier digests
+    // mix each digest at its run start, resident identity keeps the same records, and admission
+    // requires digest, grid and placeholder span to match before a covered run may be reused).
+    [[nodiscard]] bool reuse_eligible() const noexcept {
+        return identity.reusable &&
+               std::all_of(vision_items.begin(), vision_items.end(),
+                           [](const VisionItem& item) { return item.content_digest.has_value(); });
+    }
 
-    // Drops every host patch payload while keeping the items' structural identity, as
-    // VisionPrefillSession's releases do (PreparedMediaPayload above).
+    // Fills every item's content digest from its payload's BF16 bytes and the item's grid and span.
+    // The request front end calls this once the payloads exist and before any of them is released;
+    // it is idempotent. Refuses a prompt whose item and payload slots are not one-to-one or whose
+    // payload is already gone, both of which would make the sealed identity incomplete.
+    void compute_vision_content_digests();
+
+    // Drops every host patch payload while keeping the items' structural identity (including the
+    // content digest), as VisionPrefillSession's releases do (PreparedMediaPayload above).
     void release_all_media_payloads() noexcept {
         for (auto& payload : media_payloads) { payload.reset(); }
     }

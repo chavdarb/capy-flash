@@ -22,11 +22,13 @@
 // that reads the handoff is execution/forward.h's VisualSplice parameter (M6).
 //
 // The admission math in front of the session is host-only (no device): the control plan of a
-// prepared prompt's images, the suffix use spans (items whose run ends past the reused prefix are
-// skipped, so a prefix-covered image is never encoded), the chunk projection the scheduler prices,
-// and the payload accounting (PrefillWork's vision_items/vision_patches). The per-item ceiling is
-// `--max-vision-tokens` clamped to frontend::kMaximumVisionItemMergedTokens: the deviation from
-// the flag's promise is under-permission only (image.h).
+// prepared prompt's images, the suffix use spans (a run covered by the reused prefix is skipped
+// only when the resident identity carries the same image digest, grid and span, so a covered image
+// is never encoded and a different image never reuses its columns), the chunk projection the
+// scheduler prices, and the payload accounting (PrefillWork's vision_items/vision_patches). The
+// per-item ceiling is `--max-vision-tokens` clamped to
+// frontend::kMaximumVisionItemMergedTokens: the deviation from the flag's promise is
+// under-permission only (image.h).
 
 #include "core/device.h"
 #include "core/tensor.h"
@@ -131,19 +133,29 @@ struct VisionChunk {
                                                   const VisionConfig& config,
                                                   std::uint32_t max_merged_tokens);
 
-// The suffix use spans of `prompt_plan` against a reused prefix. Until M7b widens the identity,
-// this never relies on token equality to skip an image: a covered run (end <= reuse_base) would
-// mean reusing a resident state that may hold a different image on the same placeholder run, so
-// it returns std::nullopt (no Vision work: the request cannot be served by this reuse); a frontier
-// strictly inside a run (begin < reuse_base < end) would splice rows whose cached columns the
-// prefix already fixed and is refused (by a named std::invalid_argument when that run is the
-// first one the base reaches; a covered earlier run returns no plan first). A frontier at or
-// before the first used run's begin keeps every item. An empty result (and no plan) when no item
-// survives. The plan carries the prompt plan and the widest used item. How a covered run is
-// skipped and whether an inside-run frontier can ever be accepted are M7b's image-aware identity.
+// Whether the image records admit reusing `frontier` tokens of the resident sequence: every run
+// the frontier covers (end <= frontier) appears in `resident_images` at the same item position with
+// the same content digest, grid and placeholder span, and no run is split by the frontier
+// (begin < frontier < end), which the session cannot express because it encodes whole items. A
+// text-only prompt covers and splits nothing and is admitted trivially; an image run starting
+// exactly at the frontier is not covered yet. This is the image part of admission's base
+// comparison: a false answer refuses the source rather than reaching vision_uses's named refusals.
+[[nodiscard]] bool vision_prefix_admits(const PreparedPromptData& prompt,
+                                        std::span<const VisionItem> resident_images,
+                                        std::uint32_t frontier) noexcept;
+
+// The suffix use spans of `prompt_plan` against a reused prefix. A covered image run
+// (end <= reuse_base) is skipped only when `resident_images` carries the same content digest, grid
+// and placeholder span at that item position (frontend::same_vision_identity); a mismatch throws
+// std::logic_error because admission must have refused that base first, so a token-only splice is
+// never reached. A frontier strictly inside a run (begin < reuse_base < end) is refused by name
+// (std::invalid_argument): the prefix fixed part of the run's columns from a state whose image
+// cannot be replaced. A frontier at or before the first used run's begin keeps every item. An empty
+// result (and no plan) when no item survives. The plan carries the prompt plan and the widest used
+// item.
 [[nodiscard]] std::optional<VisionPrefillPlan>
 vision_uses(const PreparedPromptData& prompt, std::shared_ptr<const VisionPromptPlan> prompt_plan,
-            std::uint32_t reuse_base);
+            std::uint32_t reuse_base, std::span<const VisionItem> resident_images);
 
 // The prefill chunk count the session's cap rule will take over the suffix, the exact feature the
 // scheduler prices: the same walk prepare_chunk() performs (a chunk ends at the next item's run

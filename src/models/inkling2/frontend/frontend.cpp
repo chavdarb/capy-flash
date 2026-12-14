@@ -217,6 +217,21 @@ PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
     return std::move(*data);
 }
 
+void PreparedPromptData::compute_vision_content_digests() {
+    if (vision_items.size() != media_payloads.size()) {
+        throw std::logic_error("prepared Vision prompt has no one-to-one payload slots");
+    }
+    for (std::size_t index = 0; index < vision_items.size(); ++index) {
+        const auto& payload = media_payloads[index];
+        if (!payload || payload->patches == nullptr) {
+            throw std::logic_error("Vision payload was released before its content digest");
+        }
+        VisionItem& item    = vision_items[index];
+        item.content_digest = frontend::vision_content_digest(payload->span(), item.grid,
+                                                              item.token_begin, item.token_count);
+    }
+}
+
 Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 Frontend::Frontend(const Frontend&)                = default;
@@ -258,7 +273,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     result.has_active_tools        = !input.options.tool_jsons.empty();
     result.filtered_out_tool_names = std::move(input.options.filtered_out_tool_names);
     result.context_cache           = std::move(input.context_cache);
-    result.prepare.seconds         = std::chrono::duration<double>(Clock::now() - start).count();
+    // The image content identity is sealed here, while every patch payload still exists: the
+    // digest stays with the VisionItem after the prefill session releases the payload.
+    if (!result.vision_items.empty()) { result.compute_vision_content_digests(); }
+    result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
 

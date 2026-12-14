@@ -3,7 +3,8 @@
 // shapes), the lazy per-item encode through execution/vision.cpp, the tp 2 handoff of the merged
 // rows to the receiving rank, the chunk walk that reuses an active item across a straddle, and
 // the release of encoded host payloads through the real media carrier
-// (frontend/prepared_prompt.h). Pure host half of the same contract (chunk projection, use-span
+// (frontend/prepared_prompt.h), including the content digest's survival for the next turn's
+// prefix identity. Pure host half of the same contract (chunk projection, use-span
 // selection, pricing, plan re-checks, ceiling clamp, workspace arithmetic) is
 // test_inkling2_vision_admission (CPU only).
 //
@@ -238,9 +239,12 @@ int run_placement(const std::string& artifact, int tp, int vision_rank) {
         prompt.media_payloads.push_back(std::make_unique<ink::PreparedMediaPayload>(
             std::make_unique<std::uint16_t[]>(elements), elements));
     }
+    prompt.compute_vision_content_digests();
+    const std::vector<ink::VisionItem> sealed_images = prompt.vision_items;
     const auto prompt_plan = std::make_shared<const detail::VisionPromptPlan>(
         detail::plan_prompt_vision(prompt, tower, ink::frontend::kMaximumVisionItemMergedTokens));
-    std::optional<detail::VisionPrefillPlan> suffix = detail::vision_uses(prompt, prompt_plan, 0);
+    std::optional<detail::VisionPrefillPlan> suffix =
+        detail::vision_uses(prompt, prompt_plan, 0, {});
     if (!suffix) {
         fail("the two-image prompt has no Vision work");
         return 1;
@@ -331,6 +335,16 @@ int run_placement(const std::string& artifact, int tp, int vision_rank) {
         }
         if (handoff_peak != 16 * hidden * 2) {
             fail("the session did not record the handoff peak");
+        }
+        // Production released both items' payloads during the walk; their content records and the
+        // prompt's reuse eligibility must survive it for the next turn's identity check.
+        for (std::size_t i = 0; i < sealed_images.size(); ++i) {
+            if (!ink::same_vision_identity(sealed_images[i], prompt.vision_items[i])) {
+                fail("a released payload changed the retained image identity");
+            }
+        }
+        if (!prompt.reuse_eligible()) {
+            fail("releasing the encoded payloads made the image prompt ineligible for reuse");
         }
     } catch (const std::exception& error) {
         fail(std::string("the Vision walk did not complete: ") + error.what());

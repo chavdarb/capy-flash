@@ -6,6 +6,7 @@ add_library(ninfer_inkling2_frontend STATIC
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_template.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/output_parser.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/output_session.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/digest.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/processor.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/image.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/prompt_layout.cpp"
