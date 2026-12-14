@@ -53,8 +53,9 @@ No training or adapter work is involved: the tower is an exact import, like ever
 
 ## Current behavior and the limitation
 
-- `--vision` is refused at startup: `parse_config` (`src/models/inkling2/config.cpp:221`) and
-  `validate_options` (`src/models/inkling2/instance.cpp:63`); README ("Inkling 2 Mini is text
+- `--vision` is stopped at Engine startup by `validate_options`
+  (`src/models/inkling2/instance.cpp`); the config layer now parses the `vision` component and
+  refuses `--vision` on an artifact without one (reconversion message). README ("Inkling 2 Mini is text
   only: `--vision` is refused at startup") and the scope table in
   `docs/maintainer/inkling2-model.md`.
 - `models/registry.h` `registered_vision` knows only `qwen3_5_vision` and `qwen4_exp_vision`; the
