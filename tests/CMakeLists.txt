@@ -1,5 +1,10 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+# The npz goldens of tests/fixtures/inkling2_vision are DEFLATE-compressed; the reader in
+# tests/models/inkling2/npz_reader.h inflates them with system zlib. Test-only, so a product-only
+# configure needs no zlib.
+find_package(ZLIB REQUIRED)
+
 include(cmake/NinferTests.cmake)
 include(cmake/CoreTests.cmake)
 include(artifact/tests.cmake)

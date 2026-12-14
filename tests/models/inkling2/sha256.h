@@ -3,7 +3,7 @@
 // A minimal SHA-256 (FIPS 180-4) to tie the embedded golden headers of
 // tests/fixtures/inkling2_vision to the committed npz files; the build has no hashing dependency.
 // Self-checked against the standard vectors (check_sha256_self_test) before use. Shared by
-// test_inkling2_vision_control_tables and test_inkling2_vision_encoder.
+// test_inkling2_vision_control_tables and test_inkling2_npz_reader.
 
 #include <array>
 #include <cstdint>

@@ -279,3 +279,43 @@ set_tests_properties(
   ninfer_inkling2_loopcd_decode_graph_tp2_real_test
   ninfer_inkling2_loopcd_prefix_reuse_spec_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The Vision tower forward (execution/vision.cpp) against the M0 stage goldens: the val6x6 item
+# on real tower weights, every materialized stage within 2e-3 rel L2 and the merged output within
+# the 1.25x FP64 bound (tools/inkling2_vision/README.md, acceptance). The artifact must be
+# converted with the `vision` component (tools/convert/inkling2.py); without it the test skips
+# (77). Expected red on a GPU until the D=64 axial-rope and packed-attention kernels land (test
+# header). CUDA device.
+set(NINFER_TEST_INKLING2_VISION_ARTIFACT "" CACHE FILEPATH
+  "Inkling 2 artifact with the vision component for ninfer_inkling2_vision_encoder_test")
+set(inkling2_vision_args)
+if(NINFER_TEST_INKLING2_VISION_ARTIFACT)
+  set(inkling2_vision_args --artifact "${NINFER_TEST_INKLING2_VISION_ARTIFACT}")
+endif()
+ninfer_add_test(ninfer_inkling2_vision_encoder_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_encoder.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_runtime ninfer_inkling2_frontend ZLIB::ZLIB
+  ARGS ${inkling2_vision_args})
+set_tests_properties(ninfer_inkling2_vision_encoder_test PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The Vision splice in Forward::embed (execution/forward.h VisualSplice): the merged rows land at
+# their columns exactly, bypassing embed_norm, and every text column is bit-identical to the
+# unspliced run. Text-only weights suffice (synthetic artifact); CUDA device.
+ninfer_add_test(ninfer_inkling2_vision_splice_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_splice.cpp"
+  LIBRARIES ninfer_model_runtime
+  ARGS ${inkling2_synth_args})
+set_tests_properties(ninfer_inkling2_vision_splice_test PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The npz reader (tests/models/inkling2/npz_reader.h) against every committed fixture: all 103 npz
+# files re-hashed to the manifest SHA-256s, every member's dtype and shape pinned to the manifest,
+# the arrays the embedded header also carries compared bit for bit, the FP64 merged oracle read
+# exactly (its recorded bf16-vs-fp64 rel L2 recomputed), and the refusal paths checked on corrupted
+# copies. CPU only.
+ninfer_add_test(ninfer_inkling2_npz_reader_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_npz_reader.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ZLIB::ZLIB ninfer::json)
