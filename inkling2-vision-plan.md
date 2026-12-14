@@ -350,9 +350,15 @@ stays expected red and the `--vision` startup refusal stays in place.
 
 ## 6. GPU window execution plan (GPUs free, root partition free)
 
-**Entering the window:** M0–M6 are committed and reviewed; M7 is committed
-(`7298e163`+`7b84e5d6`) and its review is in flight (its Critical/Important findings fold into
-Phase C/D). The only code between today and encoder parity is
+**Entering the window:** M0–M6 are committed and reviewed; M7 is committed (`7298e163`+
+`7b84e5d6`). The M7 review returned three Critical: **C1** (a text-only Program indexed an unset
+`vision_` lane and segfaulted) is fixed and mutation-controlled in `be0e23ad` — the two text
+Engine tests now pass on the GPU with the vision-bearing artifact loaded; **C2** (a straddling image
+run slices the handoff non-contiguously and `ops::scatter` rejects it) and **C3** (the token-only
+reuse skip is still open) are being fixed before any acquisition path exists, together with I1
+(configured ceiling at admission) and I5 (the shared loading library no longer depends on the
+family frontend). I2 (startup refusal > 4096), I3 (prefill timing excludes the encode) and I4
+(vision-aware recovery pricing) stay with M8/M7b. The only code between today and encoder parity is
 the two D=64 kernels and the two numerics corrections from §5 (R2 bias fusion, R3 attention form).
 Assets are complete; nothing needs downloading.
 
@@ -408,8 +414,10 @@ stage is diagnosed against the fixture before touching anything else.
 
 **C. Splice + M7 session end-to-end.** `ninfer_inkling2_vision_splice_test` (synthetic artifact) and
 `ninfer_inkling2_vision_session_test` on the real artifact with `--vision-device 1` **and** `0`;
-straddling chunk reuse, payload release, handoff peak, both-rank merged rows. Fold the M7 review's
-findings here.
+straddling chunk reuse (a partial run must splice through the full handoff with a source row
+offset — C2), payload release between chunks, handoff contents equality on both ranks, handoff
+peak. The M7 review's test gaps (both placements, contents, release-between-chunks, refusal types)
+close here.
 
 **D. M7b — image-aware prefix identity** (before images are Engine-reachable). Request and resident
 identity carry the image content digest, grid and placeholder span (retained after payload release);

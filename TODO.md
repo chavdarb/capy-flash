@@ -25,7 +25,8 @@ fixture), M6 tower forward + name-complete loader binding + splice hook (encoder
 splice tests registered behind artifact env gates, 77-skip; a zlib npz reader qualifies all 103
 goldens on cpu), M7 program integration (session + admission + prefill splice wiring, both TP2
 handoffs, a generated `NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT`; committed `7298e163`+`7b84e5d6`,
-CPU-verified 88/88, review in flight) and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
+CPU-verified 88/88; review found C1/C2/C3 — C1 fixed in `be0e23ad` and mutation-controlled on the
+GPU, C2/C3 plus I1/I5 in fix) and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
 D=64 profiles with named kernel-pending throws) plus their qualification suites; each step was
 reviewed by a separate reviewer (all Critical/Important findings fixed). An **independent review**
 (2026-12-14) of the plan against the issue and the code raised two release blockers now reconciled in
@@ -90,7 +91,7 @@ ninfer_gpu_memory`); one model and one tower at a time; one uninterrupted block.
 1. **Numerics fixes**, then their GPU qualification: `linear` bias operand (FP32 accumulator, one
    cast) + cancellation fixture; tower rewire; D=64 packed attention to the pinned BF16-exponential
    form; D=64 axial rope kernel; delete the "kernel pending" couplings. Gates: rope /
-   softmax_attention / scaled_residual_add / vision_pos_embed / linear_bias suites.
+   softmax_attention / scaled_residual_add / vision_pos_embed / linear_bias suites. *In flight.*
 2. **M6 encoder parity** on the real artifact: 12 stages ≤ 2e-3 rel, merged ≤ 1.2801e-2; record
    per-stage numbers (embed and attn are the sensitive stages).
 3. **Splice + M7 session e2e**: synthetic splice; session on the real artifact at `--vision-device`
