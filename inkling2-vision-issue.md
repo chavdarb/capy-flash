@@ -79,9 +79,10 @@ and the released artifact, install path and scope table all change.
 - A vision component in the `inkling2_mini` conversion recipe, with the upstream
   `Inkling2ImageProcessor` semantics (rescale/normalize 0.5, native patch 20, merge 2, posemb
   interpolation) reproduced exactly from the Transformers reference.
-- Works alongside the existing Inkling features unless explicitly narrowed: `--spec mtp/dflash2/auto`
-  (drafters only consume text tokens after the image block — to be verified, not assumed), prefix
-  reuse at `--max-concurrency 1`, LoopCD, thinking budget, tool calls.
+- Works alongside the existing Inkling features unless explicitly narrowed: `--spec mtp/dflash2/auto`,
+  prefix reuse at `--max-concurrency 1`, LoopCD, thinking budget, tool calls. (The prefill feeds the
+  active drafter the target features of the prompt, image positions included; drafter state/position
+  handling with images is a release gate, M10, not an assumption.)
 - **Not proposed:** video (despite `temporal_patch_size: 2`), CausalScoring/perplexity on image
   inputs, more than `--max-vision-tokens` per item, retraining or requantizing the tower.
 

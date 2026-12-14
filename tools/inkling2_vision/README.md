@@ -228,12 +228,15 @@ accuracy check therefore cannot decide attention semantics.
 
 **Attention/block semantics are gated at stage level instead:** capy's per-stage outputs are compared
 against the stage goldens (`*_prenorm_bf16`, the `*_layer00_*` stage set, `*_layer11_bf16`,
-`*_layer22_bf16`, `*_merger_fc1/gelu_bf16`, `*_rope_f32`, `*_posemb_f32`) on `val6x6` at a recorded
-tolerance of **2e-3 rel_l2** — the M6 semantics gate. Measured separations on the real tower:
-eager-vs-SDPA 7.8e-3 rel_l2 merged (4× above the gate). A reviewer reproduction with tiny random
-towers measured the eager-vs-SDPA separation at ~2.1e-3 rel (merged) / 1.6e-2 max_abs (layer states) —
-same order as the gate on merged, far above it at stage level — so the gate sits well below the
-real-tower eager/SDPA separation and detects wrong semantics where the merged accuracy bound cannot.
+`*_layer22_bf16`, `*_merger_fc1/gelu_bf16`, `*_rope_f32`, `*_posemb_f32`) on `val6x6` at a tolerance
+of **2e-3 rel_l2** — the M6 semantics gate. What is measured today: eager-vs-SDPA differs by 7.8e-3
+rel_l2 in the *merged output* on val6x6, and a tiny-tower reproduction put the merged separation at
+~2.1e-3 with 1.6e-2 max_abs at layer states. Those merged figures justify why the merged accuracy
+bound alone cannot decide semantics; they are **not** evidence that the per-stage 2e-3 gate
+discriminates the variants on the real tower. That discrimination is a GPU-window measurement: the
+encoder run records every stage's margin for the pinned route, and a mutation run with FP32
+probabilities (temporary local patch) must exceed 2e-3 at the `attn` stage. Until both are recorded,
+the stage gate is the intended criterion, not a proven discriminator.
 
 ## Oracle provenance: installed vs `native_source`
 

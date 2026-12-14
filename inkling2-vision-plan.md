@@ -161,7 +161,9 @@ vision/pre_norm_{weight,bias}                (checkpoint backbone.ln_pre = model
                                               the input norm after embeddings, before the blocks;
                                               pinned against the M0 stage goldens)
 vision/layers/<i>/norm1_{weight,bias}  norm2_{weight,bias}
-vision/layers/<i>/attention/{query,key,value,output}{,_bias}   fused at load → qkv [3072,1024]
+vision/layers/<i>/attention/{query,key,value,output}{,_bias}   stored separate; three linears,
+                                              no load-time fusion (the artifact keeps the checkpoint's
+                                              422 names; bind_vision refuses fused qkv)
 vision/layers/<i>/layerscale_1, layerscale_2                    [1024] γ
 vision/layers/<i>/mlp/{fc1,fc2}{,_bias}                         biases exist (M1 finding)
 vision/merger/{fc1,fc2}                        4096→4096, 4096→2304; no bias (checkpoint
@@ -292,9 +294,12 @@ inside an image run, and re-enables the skip only on a full match.
 | **M7b** | Image-aware prefix identity: request and resident checkpoint identity carry the image content digest (decoded bytes), grid and placeholder span, retained after payload release; reuse frontiers inside image runs refused; the skip is re-enabled only on a full match (unblocks the M7 optimisation) | checkpoint identity (`runtime` + `frontend/prepared_prompt.*`) and `program/*` | unchanged image hits and equals a cold run; same-grid replacement misses and equals a cold run; text-only identities unchanged (bit-identical) | no token-only match can splice another image; editing/replacing an image in one conversation never reuses its state |
 | **M8** | Serving/CLI contract: the `validate_options` --vision guard removed (`instance.cpp`; the config-layer refusal is already gone), OpenAI `image_url` + Anthropic image parts on this model, streaming, multi-image, tools+images, cap/flag errors; `/v1/messages/count_tokens` expands images with the same geometry, limits and placeholder rules as generation; `--max-vision-tokens` > 4096 refused at startup by name (D7); CLI image input | serve/translate, schema tests, docs/serving.md | `test_openai_schema` / `test_anthropic_schema` image cases for `inkling-2-mini`; count_tokens matches Messages input usage on the same multi-image, odd-sized prompt; startup refusal; observable error strings; `ninfer` CLI fixture run | schema tests and serving docs change in the same commit as behavior |
 | **M9** | Docs/packaging: README row + drop "text only" sentence, inkling2-model.md scope table (Not-supported row deleted), weight-conversion guide, launcher, install.sh, model card; `tools/check_docs.py` | docs, install.sh | doc links + `git diff --check`; `check_docs`; recipe doc matches converter flags | one authority updated per contract, no parallel docs |
-| **M10** | Gates: text-path **bit-identical** proof with the vision component loaded, `--vision` off **and** on (exact compare + greedy gate `tools/tp2/gate.sh`); **real-checkpoint greedy parity vs pinned Transformers on representative screenshots** (issue requirement); drafter/agent matrix with images (`mtp`, `dflash2`, `auto`, LoopCD, thinking budgets, tools, resumed sessions); tp1 and both tp2 placements; measured: vision prefill ms per size class, per-card VRAM at 1/16 lanes, context capacity delta, decode tok/s ABBA vs baseline; optional Q8 route (03/02 numerics) only if it wins | — | recorded per AGENTS.md (target, workload, hardware, summarized result); classification: existing text paths bit-identical, new visual path qualified by M0–M6 evidence and the parity runs | release-ready artifact `--components text,mtp,dflash2,vision`; claims within measured scope; any gate that cannot run is reported unverified, never skipped silently |
+| **M10** | Gates: text-path **bit-identical** proof with the vision component loaded, `--vision` off **and** on (exact compare + greedy gate `tools/tp2/gate.sh`); **real-checkpoint greedy parity vs pinned Transformers on representative screenshots** (issue requirement); drafter/agent matrix with images (`mtp`, `dflash2`, `auto`, LoopCD, thinking budgets, tools, resumed sessions); tp1 and both tp2 placements; measured: vision prefill ms per size class, per-card VRAM at 1/16 lanes, context capacity delta, decode tok/s ABBA vs baseline | — | recorded per AGENTS.md (target, workload, hardware, summarized result); classification: existing text paths bit-identical, new visual path qualified by M0–M6 evidence and the parity runs | release-ready artifact `--components text,mtp,dflash2,vision`; claims within measured scope; any gate that cannot run is reported unverified, never skipped silently |
 
-Dependency order: M0 → M1 → M2 → (M3, M4 in parallel) → M5 → M6 → M7 → M7b → M8 → M9 → M10. M0/M3/M5
+Dependency order: M0 → M1 → M2 → (M3, M4 in parallel) → M5 → M6 → M7 → M7b → M8 → M10 → M9.
+M8 enables the route in the candidate build (guard removal, serving contract); M10 qualifies it;
+M9 publishes the artifact and advertises support only after M10 passes. No public release claim
+before M10. M0/M3/M5
 host tests run on CPU (register in `tests/cmake/TestLabels.cmake` `cpu`). Each PR maps to the Issue
 and to one coherent decision per CONTRIBUTING (M0–M5 is arguably two PRs: converter/config vs
 ops/host-math; decide with the maintainer).
@@ -408,9 +413,12 @@ loops need continuous access.
    Gate: `ctest -R 'ninfer_(rope|softmax_attention|scaled_residual_add|vision_pos_embed|linear_bias)_test'`.
 
 **B. M6 encoder parity.** Run `ninfer_inkling2_vision_encoder_test` on the real artifact. Gate: 12
-stages ≤ 2e-3 rel; merged ≤ 1.2801e-2. The sensitive stages are `embed` (~2.3e-3 floor: fp32
-accumulation + one BF16 round) and `attn` (rounding form). Record per-stage numbers; a failing
-stage is diagnosed against the fixture before touching anything else.
+stages ≤ 2e-3 rel; merged ≤ 1.2801e-2. The sensitive stages are `embed` and `attn`. The ~2.3e-3
+figure quoted earlier is the golden's own median row error against an FP64 recomputation (the
+reason the merged bound is relative to the bf16-vs-fp64 budget), **not** this test's margin;
+record the actual per-stage rel L2. Discrimination is proven, not assumed: with the attention
+forced to FP32 probabilities (temporary local patch, reverted), the `attn` stage must exceed 2e-3
+while the pinned BF16-exponential route passes.
 
 **C. Splice + M7 session end-to-end.** `ninfer_inkling2_vision_splice_test` (synthetic artifact) and
 `ninfer_inkling2_vision_session_test` on the real artifact with `--vision-device 1` **and** `0`;
@@ -434,8 +442,15 @@ amend `docs/serving/options.md` ("larger media are resized" → cap-as-reject); 
 the same commits.
 
 **F. M10 — release gates.**
-- Text path **bit-identical** with the vision component loaded, `--vision` off **and** on (exact
-  compare + `tools/tp2/gate.sh`).
+- Text path **bit-identical** with the vision component loaded, `--vision` off **and** on.
+  `tools/tp2/gate.sh` defaults to the Qwen 27B artifacts and profile, so the Inkling run must pass
+  explicit inputs: `GATE_ARTIFACT=/data/models/artifacts/inkling2-mini-real.ninfer`,
+  `GATE_SERVE_FLAGS='--tp 2 --devices 0,1 --max-concurrency 1'`, `GATE_PROMPTS=<inkling text only
+  prompts>`, and a reference recorded with `--record` from the pre-change release build (or the
+  merge-base commit built in a worktree; no downloads) against the same artifact. The gate's greedy
+  stage compares response texts exactly; add a direct token/logit exact comparison of the same
+  prompts with the vision component present (`--vision` off and on) because the gate's text compare
+  is not by itself the bit-identity proof.
 - Real-checkpoint greedy parity vs pinned Transformers on representative screenshots (short
   answers; the oracle loads `/data/models/inkling-2-mini-weights` on CPU).
 - Drafter/agent matrix with images: `mtp`, `dflash2`, `auto`, LoopCD, thinking budgets, tools,
