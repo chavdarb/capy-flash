@@ -98,8 +98,9 @@ struct VisionControl {
 
 // The tables for the images `item_begin` and after. A chunk of a suffix whose prefix already
 // covered earlier images builds only its own items; `cu_seqlens` then covers the built images
-// alone, which is what a per-call tower launch indexes by. Throws std::invalid_argument when `plan`
-// does not describe `items`.
+// alone, which is what a per-call tower launch indexes by. Every plan item's extents are matched
+// against its grid before any table is sized from the plan. Throws std::invalid_argument when
+// `plan` does not cover or does not describe `items`.
 [[nodiscard]] VisionControl build_vision_control(std::span<const VisionItemGeometry> items,
                                                  const VisionControlPlan& plan,
                                                  std::uint32_t item_begin);

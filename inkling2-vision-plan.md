@@ -195,19 +195,20 @@ merger); stage goldens pin everything else.
 ### 2.4 Control tables (`program/vision_control.h`)
 ```cpp
 struct VisionItemControl {           // host-built at admission, uploaded per chunk as needed
-    std::uint32_t patch_begin, patch_count;     // index into the request patch payload
-    std::uint32_t merged_count;                 // h·w; == placeholder run length
-    std::uint32_t segment_length;               // 1 + 4·merged_count (CLS + sub-patches)… see note
-    core::Tensor scatter_indices;               // I32 [merged_count] prompt-token positions
-    core::Tensor rope_positions;                // I32 [1+P_sub, 2]; CLS (0,0), patch (x+1, y+1)
-    core::Tensor table_indices;                 // I32 [4, P_sub]   (CLS row: index 0 weight 0 …
-    core::Tensor table_weights;                 // FP32 [4, P_sub]   handled by not adding posemb)
+    VisionItemPlan plan;                           // patch_begin/count, merged_count, segment
+    std::vector<std::int32_t> rope_positions;      // [1+P_sub, 2]; CLS (0,0), patch (row+1, col+1)
+    std::vector<std::int32_t> patch_index;         // [P_sub], segment-relative (class token at 0)
+    std::vector<std::int32_t> table_indices;       // I32 [P_sub, 4] interleaved taps (CLS row is
+    std::vector<float> table_weights;              // FP32 [P_sub, 4]  outside the payload, no taps)
 };
 ```
 Note: attention runs over **sub-patches** (P_sub = 4·h·w), so `segment_length = 1 + P_sub`; the
-merged count governs placeholders/output columns. Taps reproduce
+merged count governs placeholders/output columns. The prompt-token scatter positions are NOT in
+these tables: the frontend's `image_token_runs` gives each image's placeholder run and the session
+derives `token_begin + k` at splice time (M7). Taps reproduce
 `vision_utils.get_vision_interpolation_indices_and_weights` (align_corners=False, bilinear) exactly
-— the host builder mirrors `qwen3_5/program/vision_control.cpp:161-193` with the 32² grid.
+— the host builder mirrors `qwen3_5/program/vision_control.cpp:161-193` with the 32² grid, in the
+interleaved `[P_sub, 4]` order the oracle's reshape and the shipped `vision_pos_embed` kernel use.
 
 ### 2.5 Session (`program/vision_prefill.h`)
 Mirror the qwen mechanism (D1): `VisionUseSpan` per suffix item (skipped if prefix-covered),
@@ -227,7 +228,8 @@ payloads are freed after encode. Startup plan (max merged extent from `--max-vis
   (0,0) → identity handled by positions, not a kernel special case. Registered geometry 16 heads.
 - **`packed_softmax_attention`:** add D=64/Hq=Hkv=16 registration, scale `1/√64`, equal segments per
   launch (per-image, D4); contiguous in/out; no score-bias inputs (biases pre-applied).
-- **`vision_pos_embed_add`:** keep the [4,P] host-weight contract; add a D=1024 vectorized fast
+- **`vision_pos_embed_add`:** keep the [P,4] host-weight contract (interleaved per patch, as M3
+  builds them and `kernel/vision_pos_embed.cuh:21` indexes them); add a D=1024 vectorized fast
   path **bit-identical** to the generic path (parity test).
 - **`linear` registrations** (per stored qtype of D3, BF16-direct first):
   `[1024,1200]`, `[1024,1024]`, `[3072,1024]`, `[4096,1024]`, `[1024,4096]`, `[4096,4096]`,

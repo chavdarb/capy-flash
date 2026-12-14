@@ -143,6 +143,10 @@ VisionControl build_vision_control(std::span<const VisionItemGeometry> items,
     if (merge <= 0 || side <= 0) {
         throw std::invalid_argument("vision control plan has no geometry");
     }
+    // The table index is `axis * side + axis` in int32: refuse a side whose square leaves int32
+    // before any table is built (`plan_vision_control` pins the same bound for a plan it builds).
+    checked_i32(static_cast<std::uint64_t>(side) * static_cast<std::uint64_t>(side),
+                "posemb table entries");
 
     VisionControl control;
     control.item_begin = item_begin;
@@ -151,8 +155,19 @@ VisionControl build_vision_control(std::span<const VisionItemGeometry> items,
 
     for (std::size_t index = item_begin; index < items.size(); ++index) {
         VisionItemControl built;
-        built.plan             = plan.items[index];
-        const PatchGrid grid   = patch_grid(items[index].grid, merge);
+        built.plan           = plan.items[index];
+        const PatchGrid grid = patch_grid(items[index].grid, merge);
+        // Validate the plan against the grids BEFORE sizing any table from the plan: a plan built
+        // from different grids (a stale re-admission) must be refused, not written past the
+        // allocation it describes.
+        const std::uint64_t grid_patches =
+            static_cast<std::uint64_t>(grid.height) * static_cast<std::uint64_t>(grid.width);
+        if (grid_patches != built.plan.patch_count ||
+            built.plan.merged_count != grid_patches / (static_cast<std::uint64_t>(merge) *
+                                                       static_cast<std::uint64_t>(merge)) ||
+            built.plan.segment_length != 1U + built.plan.patch_count) {
+            throw std::invalid_argument("vision control plan does not describe the prepared media");
+        }
         const std::size_t rows = built.plan.patch_count;
         built.rope_positions.assign((rows + 1) * 2, 0); // the class row stays (0, 0)
         built.table_indices.resize(rows * kTaps);
@@ -199,6 +214,9 @@ VisionControl build_vision_control(std::span<const VisionItemGeometry> items,
             throw std::logic_error("vision control grid does not cover its patch count");
         }
         control.items.push_back(std::move(built));
+        // The per-image tables above are grid-derived; the plan's packed extents (validated to
+        // match those grids) govern placement in the request payload, the cu here covers only the
+        // built chunk.
         control.cu_seqlens.push_back(static_cast<std::int32_t>(control.cu_seqlens.back()) +
                                      static_cast<std::int32_t>(rows + 1));
     }

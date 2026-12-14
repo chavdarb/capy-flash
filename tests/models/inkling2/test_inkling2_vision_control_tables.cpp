@@ -1,6 +1,6 @@
 // Inkling 2 Vision host control and patch math (src/models/inkling2/program/vision_control.*,
 // frontend/processor.*, frontend/prompt_layout.*), CPU only, byte-exact against the M0 goldens
-// (tools/inkling2_vision/golden.py, tests/fixtures/inkling2_vision/README.md).
+// (tools/inkling2_vision/golden.py, tools/inkling2_vision/README.md).
 //
 // 1. Control tables: for every table fixture the plan and the built tables reproduce the oracle's
 //    `image_grid_thw`-derived tensors bit for bit - the posemb bilinear taps and FP32 weights, the
@@ -17,7 +17,6 @@
 // 5. The embedded golden copies are tied to the committed npz bytes by the manifest SHA-256s
 //    (recomputed here, with the SHA-256 itself self-checked on the FIPS vectors).
 
-#include "artifact/fixture.h"
 #include "fixtures/inkling2_vision/inkling2_vision_golden.h"
 #include "models/inkling2/config.h"
 #include "models/inkling2/frontend/processor.h"
@@ -41,7 +40,6 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::models;
-using ninfer::test::artifact_fixture::require;
 using namespace ninfer::testing::inkling2_vision;
 namespace frontend = ninfer::models::inkling2::frontend;
 using inkling2::VisionConfig;
@@ -326,6 +324,16 @@ void check_table_rejections() {
                  "does not cover", "a plan with a short cu_seqlens built tables");
     rejects_with([&] { (void)inkling2::build_vision_control(items, plan, 3); }, "does not cover",
                  "building past the media was accepted");
+    // A plan of the right shape but of another grid (a stale re-admission) is refused before any
+    // table is sized from it: the extents must match the grids, not merely the item count.
+    inkling2::VisionControlPlan stale_patches = plan;
+    stale_patches.items[1].patch_count        = plan.items[1].patch_count * 2;
+    rejects_with([&] { (void)inkling2::build_vision_control(items, stale_patches, 0); },
+                 "does not describe", "a plan whose patch count contradicted the grid built");
+    inkling2::VisionControlPlan stale_merged = plan;
+    stale_merged.items[0].merged_count       = 2; // the 1x1-tile grid merges to exactly one token
+    rejects_with([&] { (void)inkling2::build_vision_control(items, stale_merged, 0); },
+                 "does not describe", "a plan whose merged count contradicted the grid built");
     // The processor's own refusals: no pixels, and a tower without a tile geometry.
     rejects_with([&] { (void)frontend::image_grid(config, 0, 5); }, "pixels",
                  "an empty image was gridded");
