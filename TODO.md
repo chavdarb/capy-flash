@@ -123,16 +123,53 @@ ninfer_gpu_memory`); one model and one tower at a time; one uninterrupted block.
    through Program::Execution exists until M8's acquisition path.
 3. **Splice + M7 session e2e**: synthetic splice; session on the real artifact at `--vision-device`
    1 and 0 (straddle, payload release, both-rank rows); fold the M7 review findings.
-4. **M7b image-aware prefix identity**: digest+grid+span in request and resident identity; frontiers
-   inside image runs refused; unchanged hit == cold run, same-grid replacement misses; until then
-   image-bearing prompts are not reuse-eligible.
-5. **M8 serving**: guard removal; options-driven decode Policy; D7 startup refusal > 4096;
-   OpenAI/Anthropic images, streaming, tools+images; `count_tokens` expansion parity; docs wording;
-   schema tests with the code.
-6. **M10 gates**: text bit-identical with Vision off and on; real-checkpoint greedy parity vs
-   pinned Transformers; drafter matrix (`mtp`, `dflash2`, `auto`, LoopCD, thinking, tools, resumed)
-   at tp1 and both TP2 placements; measurements; AGENTS classification and report.
-7. **M9 docs/packaging**.
+Items 1-3 are complete (item 2's landed note); the executable remainder is 4-7.
+
+4. **M7b - image-aware prefix identity** (next; mirrors the qwen3_5
+   `program/prefix_identity.cpp` + `frontend/digest.*` pattern, family-separated, no shared code).
+   - [ ] `VisionItem` gains a 32-byte SHA-256 of the canonical BF16 patch payload (own
+     `src/models/inkling2/frontend/digest.*`), computed before the payload is released; grid and
+     placeholder span live beside it and survive payload release.
+   - [ ] `prefix_digests` mixes each image's digest at its run start, so every frontier at or after a
+     run depends on the content (placeholder ids alone do not).
+   - [ ] Resident/checkpoint identity stores the same per-image records; `inspect_admission` accepts a
+     Vision base only when token prefix, grid, digest and span all match for every run the base
+     covers; `vision_uses` skips a covered run only then and still refuses an inside-run frontier.
+   - [ ] `reuse_eligible()` drops the `!has_media()` clause once a prompt's image records are complete.
+   - [ ] Tests: same image on turn 2 hits and equals a cold run bit-identically; same-grid different
+     image and a one-pixel change miss and equal a cold run; payload released before the reuse turn
+     still matches; text identities unchanged; inside-run frontier still refused.
+   - Acceptance: new prefix-reuse/vision tests + admission and session suites, 88 CPU, one GPU run.
+
+5. **M8 - serving contract** (after M7b; the request path must carry the image identity from day one).
+   - [ ] remove the `--vision` guard (`instance.cpp`, `validate_options`) and enable it in the CLI.
+   - [ ] request-side decode policy: inspect the image first; `max_decoded_pixels` derived from
+     `--max-vision-tokens`; cap-as-reject at admission, never resize.
+   - [ ] refuse `--max-vision-tokens` > 4096 at startup by name (D7).
+   - [ ] OpenAI `image_url` + Anthropic image parts: streaming, multi-image, tools+images.
+   - [ ] `/v1/messages/count_tokens` expands images with the same geometry and matches Messages usage.
+   - [ ] review items: I2 startup wording, I3 prefill timing excludes encode, I4 vision-aware
+     recovery pricing.
+   - [ ] `docs/serving/options.md` cap wording; schema tests and docs in the same commits.
+   - Acceptance: schema tests; an end-to-end engine test with images; count_tokens parity.
+
+6. **M10 - release gates** (needs the GPU window; harness prep can start now).
+   - [ ] text bit-identical with the vision component present, `--vision` off and on: reference
+     recorded with `--record` from a merge-base worktree build; `gate.sh` with
+     `GATE_ARTIFACT=/data/models/artifacts/inkling2-mini-real.ninfer`,
+     `GATE_SERVE_FLAGS='--tp 2 --devices 0,1 --max-concurrency 1'`, explicit text prompts, plus a
+     direct token/logit exact comparison (the text compare alone is not the proof).
+   - [ ] real-checkpoint greedy parity vs pinned Transformers on representative screenshots (short
+     answers; CPU oracle on `/data/models/inkling-2-mini-weights`).
+   - [ ] drafter/agent matrix: `mtp`, `dflash2`, `auto`, LoopCD, thinking budgets, tools, resumed
+     sessions; both TP2 placements and tp1 where it fits.
+   - [ ] measurements: prefill ms per size class (320x240 ... 2560x2560), per-card VRAM at 1/16
+     lanes, context-capacity delta, decode tok/s ABBA.
+   - [ ] AGENTS classification and report; unverified gates reported explicitly.
+
+7. **M9 - docs/packaging** after M10: README row and the "text only" sentence, serving docs,
+   launcher, `install.sh` components, `docs/maintainer/inkling2-model.md` scope table,
+   weight-conversion doc, model card; `check_docs.py`, `git diff --check`.
 
 ## Milestones
 
