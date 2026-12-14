@@ -4,10 +4,11 @@
 # one request at a time (more requests queue), 253,952-token context. Environment overrides, as in
 # the other launchers:
 #   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1)
-#   NINFER_VISION=1 turns images on (--vision): the artifact must carry the `vision` component, and
-#   the tower's ~1 GiB per board is taken from the context: unless NINFER_MAX_CONTEXT is set, the
-#   launcher then reserves 196608 tokens (163840 with LoopCD and both drafters). Images are capped
-#   at --max-vision-tokens (default 4096) and refused past it, never resized.
+#   NINFER_VISION=1 turns images on (--vision); --vision after the artifact does the same, as on
+#   the other launchers. The artifact must carry the `vision` component, and the tower's ~1 GiB per
+#   board is taken from the context: unless NINFER_MAX_CONTEXT is set, the launcher then reserves
+#   196608 tokens (163840 with LoopCD and both drafters). Images are capped at --max-vision-tokens
+#   4096 (the model's ceiling) and refused past it, never resized.
 #   NINFER_MAX_CONTEXT (253952; 229376 with LoopCD and both drafters, below)
 #   NINFER_PREFILL_CHUNK (4096: prompt tokens per prefill block, a multiple of 128)
 #   NINFER_MODEL_ID (inkling-2-mini: the `model` name requests must use)
@@ -88,11 +89,29 @@ case ${NINFER_DRAFTER:-auto} in
   0) drafter=() ;;
   *) echo "$0: NINFER_DRAFTER takes auto, 1, mtp, dflash2 or 0 (got ${NINFER_DRAFTER})" >&2; exit 2 ;;
 esac
+# --vision after the artifact is enough, as on the other launchers; the context default follows
+# whether images are actually on (a trailing --no-vision or --vision wins over NINFER_VISION).
+requested_vision=0
+requested_no_vision=0
+requested_limit=0
+for arg in "$@"; do
+  case $arg in
+    --vision) requested_vision=1 ;;
+    --no-vision) requested_no_vision=1 ;;
+    --max-vision-tokens) requested_limit=1 ;;
+  esac
+done
+images_on=${NINFER_VISION:-0}
+[ "$requested_vision" = 1 ] && images_on=1
+[ "$requested_no_vision" = 1 ] && images_on=0
 vision=()
-if [ "${NINFER_VISION:-0}" = 1 ]; then
+if [ "$images_on" = 1 ] && [ "${NINFER_VISION:-0}" = 1 ] && [ "$requested_no_vision" = 0 ]; then
   vision=(--vision)
-  # The tower, its encode workspace and the handoff take about 1 GiB (0.8 GiB with the DSpark
-  # drafter) from the context; these defaults leave the margins the text budgets target.
+fi
+if [ "$images_on" = 1 ] && [ "$requested_limit" = 0 ]; then vision+=(--max-vision-tokens 4096); fi
+# The tower, its encode workspace and the handoff take about 1 GiB (0.8 GiB with the DSpark
+# drafter) from the context; these defaults leave the margins the text budgets target.
+if [ "$images_on" = 1 ]; then
   context=${NINFER_MAX_CONTEXT:-196608}
 else
   context=${NINFER_MAX_CONTEXT:-253952}
@@ -102,7 +121,7 @@ if [ "${NINFER_LOOPCD:-0}" = 1 ]; then
   loopcd=(--loopcd adaptive)
   if [ -n "${NINFER_LOOPCD_OMEGA:-}" ]; then loopcd+=(--loopcd-omega "$NINFER_LOOPCD_OMEGA"); fi
   if [ "${drafter[1]:-}" = auto ] && [ -z "${NINFER_MAX_CONTEXT:-}" ]; then
-    if [ "${NINFER_VISION:-0}" = 1 ]; then context=163840; else context=229376; fi
+    if [ "$images_on" = 1 ]; then context=163840; else context=229376; fi
   fi
 fi
 export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
