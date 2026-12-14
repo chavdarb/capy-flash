@@ -154,9 +154,9 @@ int main(int argc, char** argv) {
         CUDA_CHECK(
             cudaMemcpy(columns_mem.p, columns.data(), columns.size() * 4, cudaMemcpyHostToDevice));
     }
-    exec::VisualSplice visual{
-        .embeddings = Tensor(payload_mem.p, DType::BF16, {hidden, kVisual}),
-        .columns    = Tensor(columns_mem.p, DType::I32, {kVisual}),
+    const exec::VisualSplice visual{
+        .embeddings = {Tensor(payload_mem.p, DType::BF16, {hidden, kVisual}), {}},
+        .columns    = {Tensor(columns_mem.p, DType::I32, {kVisual}), {}},
     };
 
     const auto run = [&](const exec::VisualSplice* splice, EmbedTap& tap) {
@@ -170,10 +170,10 @@ int main(int argc, char** argv) {
         ranks[0].device     = 0;
         ranks[0].state      = &state;
         ranks[0].positions  = &positions;
-        ranks[0].visual     = splice;
         exec::Forward<WorkspaceArena> forward(config, ranks, 1, exec::ForwardCollectives{}, kTokens,
                                               1);
-        forward.run({ids, ids}, exec::ForwardColumns{kTokens, 0, 0}, exec::ForwardLogits{}, &tap);
+        forward.run({ids, ids}, exec::ForwardColumns{kTokens, 0, 0}, exec::ForwardLogits{}, &tap,
+                    splice);
         execution.primary().synchronize();
     };
 

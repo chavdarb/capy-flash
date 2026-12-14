@@ -58,7 +58,7 @@ struct Forward<Arena>::Block {
 
 template <class Arena>
 void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
-                         const ForwardLogits& out, ForwardTap* taps) {
+                         const ForwardLogits& out, ForwardTap* taps, const VisualSplice* visual) {
     if constexpr (kExecute) {
         if (columns.width <= 0 || columns.width > max_tokens_ || columns.first_position < 0 ||
             columns.logit_columns < 0 || columns.logit_columns > columns.width ||
@@ -128,7 +128,7 @@ void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
         }
     }
 
-    embed(ids, b.embedding);
+    embed(ids, b.embedding, visual);
     tap(ForwardTap::kHeadTap, "embed", b.embedding);
 
     const std::int32_t split = overlap_split(T_);
@@ -291,7 +291,7 @@ void Forward<Arena>::extrapolate(Block& b, const RankTensors*& x,
 }
 
 template <class Arena>
-void Forward<Arena>::embed(const RankTensors& ids, RankTensors& x) {
+void Forward<Arena>::embed(const RankTensors& ids, RankTensors& x, const VisualSplice* visual) {
     const auto held = scopes();
     auto e          = alloc(DType::BF16, {hidden(), T_});
     each([&](int r) {
@@ -303,8 +303,8 @@ void Forward<Arena>::embed(const RankTensors& ids, RankTensors& x) {
             // placeholder columns after the norm, exactly as the tower wrote them - they bypass
             // embed_norm (tools/inkling2_vision/README.md answer (a)). With no splice this runs
             // no op, so every text-only route is bit-identical.
-            if (const auto* visual = r_[at(r)].visual; visual != nullptr) {
-                ops::scatter(visual->embeddings, visual->columns, x[at(r)], s(r));
+            if (visual != nullptr) {
+                ops::scatter(visual->embeddings[at(r)], visual->columns[at(r)], x[at(r)], s(r));
             }
         }
     });
