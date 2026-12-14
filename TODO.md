@@ -38,15 +38,43 @@ two numerics fixes, M7b identity, M8 serving (incl. `count_tokens`), M9 docs, an
 qualification in the deferred window. The Issue is not filed; per `CONTRIBUTING.md` the direction
 and ownership model need maintainer confirmation before this becomes a PR.
 
-Assets recovered from `/tmp` (2026-12-14, moved to durable storage): the **real Inkling 2 Mini
-checkpoint** is at `/data/models/inkling-2-mini-weights/` (1244 text tensors, hidden 2304, with
-mtp/tokenizer/processor_config) and a real-model conversion is at
-`/data/models/artifacts/inkling2-real-65k.ninfer`. The artifact's **text** component is current;
-its **vision** component predates the M1 contract (fused `attention/qkv`, 330 bindings) and must be
-reconverted with the current converter (text from the checkpoint, tower from
-`/data/models/inkling-2-mini-vision-encoder`) before any `--vision` load. So M10's real-checkpoint
-gates are runnable in the GPU window (the earlier "checkpoint absent" premise is void); real-tower
-evidence remains unqualified until then.
+## Assets (GPU-window prerequisites)
+
+| Need | Available at | State |
+|---|---|---|
+| Real Text weights (hidden 2304, vocab 201024, 24 layers, MoE experts, NVFP4/MXFP8 stored) | `/data/models/inkling-2-mini-weights/` (19.5 GB shard, 1244 tensors incl. `model.visual.*`, `mtp.safetensors`, tokenizer, template, `processor_config.json`) | complete |
+| Real Vision tower (422 BF16 tensors, depth 23, 16 heads × 64, projection 4096) | inside the shard above; tower-only mirror at `/data/models/inkling-2-mini-vision-encoder/` | complete, oracle-verified mirror |
+| MTP (DSpark) drafter | `mtp.safetensors` in the checkpoint | complete |
+| DFlash2 drafter | `/data/models/inkling-2-mini-dflash2/` (`incoai/Inkling-2-Mini-DFlash2`, 990 MB; sha256 `217980ab00d1…`) | fetched 2026-12-14 |
+| **Real 4-component artifact** | `/data/models/artifacts/inkling2-mini-real.ninfer` (20.97 GB, 1167 objects; report `….conversion.json`) | built 2026-12-14 with the current converter |
+| Synthetic image artifact (M7 session test) | `out/inkling2-synth-vision.ninfer` (684 MB, regenerable) | present |
+| Goldens / oracle venv / fixtures | `tests/fixtures/inkling2_vision/`, `/data/venvs/inkvision` | complete |
+
+The recovered pre-existing artifact (`inkling2-real-65k.ninfer`, fused `attention/qkv`, 330 vision
+bindings — refused by the current 422-name loader) was **deleted**; the rebuilt artifact validates
+against the loader's name derivation: exactly 422 `vision/` bindings (no missing/unexpected, no
+fused qkv), 13-member vision config (depth 23, hidden 1024, heads 16, projection 4096, text 2304),
+54 `mtp/` and 81 `dflash2/` bindings, `processor_config.json` resource, text tokenizer/template
+resources. Rebuild command (CPU, 83 s):
+
+```
+TMPDIR=/data/tmp /data/venvs/inkvision/bin/python -B -m tools.convert \
+  --model /data/models/inkling-2-mini-weights --recipe inkling2_mini \
+  --components text,mtp,vision,dflash2 --source dflash2=/data/models/inkling-2-mini-dflash2 \
+  --device cpu --name capy-flash-inkling2-mini-real \
+  --out /data/models/artifacts/inkling2-mini-real.ninfer
+```
+
+GPU-window wiring (not set now, so no `ctest` invocation can accidentally execute device code):
+
+```
+cmake -S . -B build -DNINFER_TEST_INKLING2_VISION_ARTIFACT=/data/models/artifacts/inkling2-mini-real.ninfer \
+      -DNINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT=$PWD/out/inkling2-synth-vision.ninfer
+```
+
+Nothing above is load- or generation-verified: the artifact was validated at the manifest level only
+(both GPUs remain pinned by the resident server). M10's real-checkpoint parity and the drafter
+matrix are therefore runnable but unverified.
 
 ## Milestones
 
