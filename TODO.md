@@ -195,9 +195,21 @@ Items 1-3 are complete (item 2's landed note); the executable remainder is 4-7.
      BF16 error) and the two-prompt parity above. Unverified: broad screenshot corpus/long answers
      (offline), image decode speed separately, 16-lane VRAM under concurrent load.
 
-7. **M9 - docs/packaging** after M10: README row and the "text only" sentence, serving docs,
-   launcher, `install.sh` components, `docs/maintainer/inkling2-model.md` scope table,
-   weight-conversion doc, model card; `check_docs.py`, `git diff --check`.
+7. **M9 - docs/packaging** (done). README: the model row, intro and Inkling section now say text
+   and images (`NINFER_VISION=1`), 20.97 GB with the tower and both drafters, the conversion command
+   with `--components text,mtp,vision,dflash2`, an Images bullet with the 4096 cap, the refusal
+   rule, the launcher's 196,608-token default and the M10 measurements; the "text only" limitation
+   is gone. `docs/serving/capy-flash.md`: the model table, launcher env, Vision section and an
+   Images bullet (digest reuse, two-turn 45/56, timings). `docs/cli.md` and
+   `docs/serving/options.md`: the Inkling cap exception. `docs/maintainer/inkling2-model.md`: the
+   scope table (images supported; video/past-cap refused), the vision component and an Images
+   section. `docs/weight-conversion.md`: components, sizes and the conversion command.
+   `install.sh`: description, sizes, the conversion command and an images line in the ready
+   message. `tools/release/capy-serve-inkling2-mini.sh`: `NINFER_VISION=1`, with 196,608 tokens of
+   context by default (163,840 with LoopCD and both drafters). The Hugging Face model card and the
+   re-upload of the artifact are release actions outside the repository (not performed here; the
+   hosted 20.3 GB file predates the vision component). Verified: `tools/check_docs.py`,
+   `git diff --check`, `bash -n` on both scripts.
 
 ## Milestones
 

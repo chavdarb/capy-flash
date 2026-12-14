@@ -119,24 +119,30 @@ On a 12-core Ryzen 9 9900X the text and MTP layers take 26 minutes and the tower
 Serve it with `serve-qwen4-35b.sh` (`--profile 35b-a3b`, `--vision` for images). The time follows the disk when the
 checkpoint is not in the page cache (45 minutes at ~100 MB/s on a synthetic checkpoint of the same size).
 
-Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, text only) converts with `inkling2_mini`. The checkpoint's
+Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, text and images) converts with `inkling2_mini`. The checkpoint's
 own formats are kept, nothing is requantized: NVFP4 and MXFP8 experts are imported as stored, dense
-weights stay BF16 or FP32 ([Inkling 2 model](maintainer/inkling2-model.md)). `--components text,mtp` adds the
+weights stay BF16 or FP32, and the 422 vision-tower tensors are copied BF16 verbatim
+([Inkling 2 model](maintainer/inkling2-model.md)). `--components ...,vision` adds the tower (the same checkpoint's
+`model.visual.*`, plus its `processor_config.json`), which `NINFER_VISION=1` (or `--vision`) serves; the tower
+takes one board and about 1 GiB of context per board. `--components text,mtp` adds the
 checkpoint's DSpark drafter (`mtp.safetensors`, BF16 words kept; its head's output projection is stored folded into
 the output head), which `--spec mtp` uses; with the default `text` the artifact has no drafter.
 `--components text,dflash2 --source dflash2=DIR` adds a DFlash2 drafter from its own checkpoint (e.g.
 `incoai/Inkling-2-Mini-DFlash2`, projections stored Q8), which `--spec dflash2` uses; `--components text,mtp,dflash2`
-keeps both drafters, which `--spec auto` (the launcher's default) needs (the published artifact is this, with the
-fine-tuned DSpark drafter in place of the checkpoint's `mtp.safetensors`). The text component alone converts on the CPU
-in a minute or less (1 GB of RAM) into 19.0 GB; with the DSpark drafter the artifact is 19.7 GB, with both drafters
-20.3 GB. The checkpoint takes 20.2 GB:
+keeps both drafters, which `--spec auto` (the launcher's default) needs; adding `vision` gives the released artifact
+(20.97 GB), with the fine-tuned DSpark drafter in place of the checkpoint's `mtp.safetensors`. The text component alone
+converts on the CPU in a minute or less (1 GB of RAM) into 19.0 GB; with the DSpark drafter the artifact is 19.7 GB,
+with both drafters 20.3 GB, with the tower and both drafters 20.97 GB. The checkpoint takes 20.2 GB:
 
 ```bash
 hf download thinkingmachines/Inkling-2-Mini --local-dir /path/to/Inkling-2-Mini
+hf download incoai/Inkling-2-Mini-DFlash2 --revision 4f9088ea66c21f2b99ed657d1941c306b03e84d2 \
+  --local-dir /path/to/Inkling-2-Mini-DFlash2
 python3 -m tools.convert \
   --model /path/to/Inkling-2-Mini \
   --recipe inkling2_mini \
-  --components text,mtp \
+  --components text,mtp,vision,dflash2 \
+  --source dflash2=/path/to/Inkling-2-Mini-DFlash2 \
   --device cpu \
   --name inkling-2-mini \
   --out models/capy-flash-inkling2-mini-nvfp4.ninfer

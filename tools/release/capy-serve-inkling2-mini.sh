@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Inkling 2 Mini launcher for the release tarball: capy-serve-inkling2-mini.sh <artifact> [server flags...]
-# Two 16 GB sm_120 boards in tensor parallel (no P2P needed): text only, one request at a time (more
-# requests queue), 253,952-token context. Environment overrides, as in the other launchers:
+# Two 16 GB sm_120 boards in tensor parallel (no P2P needed): text, and images with NINFER_VISION=1,
+# one request at a time (more requests queue), 253,952-token context. Environment overrides, as in
+# the other launchers:
 #   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1)
+#   NINFER_VISION=1 turns images on (--vision): the artifact must carry the `vision` component, and
+#   the tower's ~1 GiB per board is taken from the context: unless NINFER_MAX_CONTEXT is set, the
+#   launcher then reserves 196608 tokens (163840 with LoopCD and both drafters). Images are capped
+#   at --max-vision-tokens (default 4096) and refused past it, never resized.
 #   NINFER_MAX_CONTEXT (253952; 229376 with LoopCD and both drafters, below)
 #   NINFER_PREFILL_CHUNK (4096: prompt tokens per prefill block, a multiple of 128)
 #   NINFER_MODEL_ID (inkling-2-mini: the `model` name requests must use)
@@ -83,15 +88,25 @@ case ${NINFER_DRAFTER:-auto} in
   0) drafter=() ;;
   *) echo "$0: NINFER_DRAFTER takes auto, 1, mtp, dflash2 or 0 (got ${NINFER_DRAFTER})" >&2; exit 2 ;;
 esac
-context=${NINFER_MAX_CONTEXT:-253952}
+vision=()
+if [ "${NINFER_VISION:-0}" = 1 ]; then
+  vision=(--vision)
+  # The tower, its encode workspace and the handoff take about 1 GiB (0.8 GiB with the DSpark
+  # drafter) from the context; these defaults leave the margins the text budgets target.
+  context=${NINFER_MAX_CONTEXT:-196608}
+else
+  context=${NINFER_MAX_CONTEXT:-253952}
+fi
 loopcd=()
 if [ "${NINFER_LOOPCD:-0}" = 1 ]; then
   loopcd=(--loopcd adaptive)
   if [ -n "${NINFER_LOOPCD_OMEGA:-}" ]; then loopcd+=(--loopcd-omega "$NINFER_LOOPCD_OMEGA"); fi
-  if [ "${drafter[1]:-}" = auto ] && [ -z "${NINFER_MAX_CONTEXT:-}" ]; then context=229376; fi
+  if [ "${drafter[1]:-}" = auto ] && [ -z "${NINFER_MAX_CONTEXT:-}" ]; then
+    if [ "${NINFER_VISION:-0}" = 1 ]; then context=163840; else context=229376; fi
+  fi
 fi
 export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$here/bin/ninfer-serve" "$artifact" "${parallel[@]}" "${drafter[@]}" "${loopcd[@]}" \
+exec "$here/bin/ninfer-serve" "$artifact" "${parallel[@]}" "${drafter[@]}" "${vision[@]}" "${loopcd[@]}" \
   --host "${NINFER_HOST:-127.0.0.1}" --port "${NINFER_PORT:-8080}" \
   --max-context "$context" --prefill-chunk "${NINFER_PREFILL_CHUNK:-4096}" --embedding-host \
   --model-id "${NINFER_MODEL_ID:-inkling-2-mini}" "$@"
