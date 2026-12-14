@@ -155,7 +155,8 @@ void rejections() {
     directory.components["text"].config = base;
     require(inkling2::is_inkling2(directory), "the Inkling component is recognized");
     require(inkling2::parse_config(directory, {}).text.visits.size() == 48, "Text backbone");
-    rejects([&] { (void)inkling2::parse_config(directory, {.vision = true}); }, "Vision accepted");
+    rejects([&] { (void)inkling2::parse_config(directory, {.vision = true}); },
+            "--vision on a text-only artifact accepted");
     require(!inkling2::parse_config(directory, {.speculative = SpeculativeBackend::Mtp}).draft,
             "MTP without the mtp component: no drafter");
     require(

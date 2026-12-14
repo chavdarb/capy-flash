@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/inkling2/config.h"
+#include "models/inkling2/frontend/image.h"
 #include "models/inkling2/frontend/output_session.h"
 #include "ninfer/types.h"
 #include "runtime/contract/request.h"
@@ -22,12 +24,23 @@ struct FrontendResources {
     std::string_view tokenizer_config_json;
     std::string_view chat_template_jinja;
     std::string_view generation_config_json;
+    // The artifact's Vision component (Config::vision); null when the artifact has none. Read
+    // only during make_frontend, which copies it.
+    const VisionConfig* vision = nullptr;
 };
 
 struct FrontendOptions {
     // Replaces the artifact's chat template when set.
     std::filesystem::path chat_template_path;
     std::uint32_t max_context = 2'048;
+    // Accept image input (the Engine's --vision). Off, a request carrying media is refused and the
+    // Engine strips media parts before preparation, so the text path is unchanged.
+    bool vision_enabled = false;
+    // Merged-token ceiling of one image, already clamped to the model's registered bound
+    // (frontend/image.h kMaximumVisionItemMergedTokens): images past it are refused, never
+    // resized.
+    std::uint32_t max_item_vision_tokens =
+        static_cast<std::uint32_t>(frontend::kMaximumVisionItemMergedTokens);
 };
 
 // Sampling of generation_config.json (do_sample, temperature, top_p, top_k), the same for the
@@ -61,8 +74,9 @@ private:
     friend class PreparedPromptAccess;
 };
 
-// Inkling 2 input and output semantics behind the Engine's frontend contract. Images, structured
-// output (grammars) and tool_choice selection are rejected with RequestError.
+// Inkling 2 input and output semantics behind the Engine's frontend contract. Images are accepted
+// with vision_enabled (each one decoded, tiled and expanded to its merged-token placeholder run);
+// video, structured output (grammars) and tool_choice selection are rejected with RequestError.
 class Frontend {
 public:
     Frontend(const Frontend&);

@@ -134,6 +134,11 @@ private:
 } // namespace
 
 Parameters::Parameters(const Model& source, int device)
-    : model(source), device(device), text(Prepare(source, device).text()) {}
+    : model(source), device(device), text(Prepare(source, device).text()) {
+    if (source.weights().vision &&
+        source.resident(source.weights().vision->patch_embedding, device)) {
+        vision = prepare_vision_parameters(source, device);
+    }
+}
 
 } // namespace ninfer::models::inkling2::execution

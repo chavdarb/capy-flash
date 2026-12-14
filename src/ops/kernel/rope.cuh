@@ -3,7 +3,8 @@
 // Implements: include/ninfer/ops/rope.h
 // Fixed matches: BF16 Qwen3.6 Text 24Q/4K and 16Q/2K at D/R=256/64, DFlash 32Q/8K at
 // D/R=128/128, plus packed Vision 16Q/16K at D/R=72/72. One CTA owns one token and shares its
-// rotary coefficients across heads.
+// rotary coefficients across heads. The Vision axial 2-D D/R=64 mode has its own kernel below
+// (adjacent interleaved pairs, which no split-half launch detail can express).
 
 #include "ops/common/dflash_rope.cuh"
 #include "ops/kernel/text_rope_yarn.cuh"
@@ -170,6 +171,73 @@ __global__ void rope_fixed_split_kernel(const std::int32_t* positions, __nv_bflo
     } else {
         apply_rope_head<kHeadDim, kHalf>(k, k_token_stride, combined_head - QHeads, token, lane, c0,
                                          c1, s0, s1);
+    }
+}
+
+// Vision axial 2-D (Inkling 2 Mini, rope.h): head_dim = rotary_dim = 64, so all 64 dimensions
+// rotate as adjacent interleaved pairs (2j, 2j+1), j in [0,32). The first 16 pairs take the
+// width coordinate (positions column 1) and the second 16 the height coordinate (column 0), each
+// block restarting at theta^0 with local exponent -2*(j%16)/32 -- the oracle's
+// cat([freq_w, freq_h]).repeat_interleave(2) over an (N,2)=(row,col) position table. Angle and
+// sin/cos are FP32, each rotated value crosses one BF16 rounding.
+inline constexpr int kAxialRopeDim     = 64;
+inline constexpr int kAxialRopePairs   = kAxialRopeDim / 2; // 32
+inline constexpr int kAxialRopeBlock   = kAxialRopeDim / 4; // 16 pairs per coordinate
+inline constexpr int kAxialRopeThreads = 128;
+
+__device__ __forceinline__ void axial_rope_sincos(const std::int32_t* positions, int tokens,
+                                                  int token, int pair, float theta, float* sine,
+                                                  float* cosine) {
+    const int axis = pair < kAxialRopeBlock ? 1 : 0;
+    const float exponent =
+        -2.0F * static_cast<float>(pair % kAxialRopeBlock) / static_cast<float>(kAxialRopePairs);
+    // The frequency is the oracle's inverse-frequency buffer, which the BF16 model load rounds to
+    // BF16 (Inkling2VisionRotaryEmbedding keeps inv_freq as a non-persistent buffer, so .to(bf16)
+    // converts it and the rope forward widens the rounded values back with .float()). Measured
+    // against the committed val6x6 rope table: the BF16-rounded frequencies reproduce the golden
+    // cos/sin to 6e-8, the exact FP32 ones differ by up to 1.3e-3, which alone keeps the layer-0
+    // attention stage above the 2e-3 gate.
+    const float frequency = __bfloat162float(__float2bfloat16_rn(powf(theta, exponent)));
+    const float angle =
+        static_cast<float>(positions[static_cast<std::int64_t>(axis) * tokens + token]) * frequency;
+    sincosf(angle, sine, cosine);
+}
+
+// One CTA per token, lane = pair, one warp per (q or k) head. The position (0,0) makes every
+// angle zero, so a CLS row is a bit-exact identity through the positions table, not a branch.
+__global__ void rope_vision_axial_kernel(const std::int32_t* positions, __nv_bfloat16* q,
+                                         __nv_bfloat16* k, std::int32_t tokens,
+                                         std::int64_t q_token_stride, std::int64_t k_token_stride,
+                                         std::int32_t q_heads, std::int32_t k_heads, float theta) {
+    __shared__ float sin_cache[kAxialRopePairs];
+    __shared__ float cos_cache[kAxialRopePairs];
+    const int token = static_cast<int>(blockIdx.x);
+    if (token >= tokens) { return; }
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (static_cast<int>(threadIdx.x) < kAxialRopePairs) {
+        const int pair = static_cast<int>(threadIdx.x);
+        axial_rope_sincos(positions, tokens, token, pair, theta, &sin_cache[pair],
+                          &cos_cache[pair]);
+    }
+    __syncthreads();
+
+    const float cosine    = cos_cache[lane];
+    const float sine      = sin_cache[lane];
+    const int block_warps = static_cast<int>(blockDim.x) >> 5;
+    for (int combined = warp; combined < q_heads + k_heads; combined += block_warps) {
+        const bool is_q     = combined < q_heads;
+        const int head      = is_q ? combined : combined - q_heads;
+        __nv_bfloat16* data = is_q ? q : k;
+        const std::int64_t base =
+            static_cast<std::int64_t>(token) * (is_q ? q_token_stride : k_token_stride) +
+            static_cast<std::int64_t>(head) * kAxialRopeDim;
+        const std::int64_t lo = base + 2 * lane;
+        const float first     = __bfloat162float(data[lo]);
+        const float second    = __bfloat162float(data[lo + 1]);
+        data[lo]              = __float2bfloat16_rn(first * cosine - second * sine);
+        data[lo + 1]          = __float2bfloat16_rn(second * cosine + first * sine);
     }
 }
 

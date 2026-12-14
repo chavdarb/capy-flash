@@ -8,27 +8,28 @@
 
 namespace ninfer::ops::detail {
 
-void scatter_launch(const Tensor& src, const Tensor& indices, Tensor& dst, cudaStream_t stream) {
+void scatter_launch(const Tensor& src, const Tensor& indices, Tensor& dst,
+                    std::int32_t source_row_offset, cudaStream_t stream) {
     constexpr int block        = 256;
     constexpr int vector_block = 128;
     const int d                = src.ne[0];
-    const int vision           = src.ne[1];
+    const int columns          = indices.ne[0];
     const auto src_addr        = reinterpret_cast<std::uintptr_t>(src.data);
     const auto dst_addr        = reinterpret_cast<std::uintptr_t>(dst.data);
     if ((d % 8) == 0 && ((src_addr | dst_addr) & 0xfu) == 0) {
-        scatter_bf16x8_kernel<<<vision, vector_block, 0, stream>>>(
+        scatter_bf16x8_kernel<<<columns, vector_block, 0, stream>>>(
             static_cast<const uint4*>(src.data), static_cast<const std::int32_t*>(indices.data),
-            static_cast<uint4*>(dst.data), d / 8);
+            static_cast<uint4*>(dst.data), d / 8, source_row_offset);
     } else if ((d & 1) == 0 && ((src_addr | dst_addr) & 0x3u) == 0) {
-        scatter_bf16x2_kernel<<<vision, block, 0, stream>>>(
+        scatter_bf16x2_kernel<<<columns, block, 0, stream>>>(
             static_cast<const __nv_bfloat162*>(src.data),
             static_cast<const std::int32_t*>(indices.data), static_cast<__nv_bfloat162*>(dst.data),
-            d / 2);
+            d / 2, source_row_offset);
     } else {
-        scatter_scalar_kernel<<<vision, block, 0, stream>>>(
+        scatter_scalar_kernel<<<columns, block, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(src.data),
             static_cast<const std::int32_t*>(indices.data), static_cast<__nv_bfloat16*>(dst.data),
-            d);
+            d, source_row_offset);
     }
     CUDA_CHECK(cudaGetLastError());
 }

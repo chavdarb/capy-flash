@@ -223,6 +223,15 @@ LogicalShard shard_rule(std::string_view name, const artifact::Shape& shape, con
     if (tp == 1) { return {}; }
     if (name.starts_with("mtp/")) { return draft_shard(name, shape, draft, tp); }
     if (name.starts_with("dflash2/")) { return dflash2_shard(name, shape, dflash2, tp); }
+    if (name.starts_with("vision/")) {
+        // The tower is held whole by the one rank that encodes (LoadOptions::vision_rank): every
+        // Text parameter splits across both ranks, and the encoder runs on its holder alone; the
+        // merged rows reach the other rank through the prefill handoff (plan M7).
+        if (options.vision_rank < 0 || options.vision_rank >= tp) {
+            reject(name, "names no rank to hold the Vision tower");
+        }
+        return whole(ShardAxis::SingleDevice, options.vision_rank);
+    }
     if (name == "text/token_embedding" || name == "text/embedding_norm" ||
         name == "text/final_queries" || name == "text/final_norm") {
         return whole(ShardAxis::Replicated);

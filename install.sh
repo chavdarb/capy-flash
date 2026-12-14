@@ -8,7 +8,7 @@
 #   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
 #                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
 #                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images)
-#                      or inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
+#                      or inkling2-mini (Inkling 2 Mini, two GPUs, 20.97 GB, text and images)
 #   --version vX.Y.Z   release tag (default: the latest release)
 #   --check            only check the machine, download nothing
 #   --no-model         download the release only
@@ -22,7 +22,7 @@ usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|q
   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images)
-                     or inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
+                     or inkling2-mini (Inkling 2 Mini, two GPUs, 20.97 GB, text and images)
   --version vX.Y.Z   release tag (default: the latest release)
   --check            only check the machine, download nothing
   --no-model         download the release only
@@ -89,7 +89,8 @@ case $model in
     model_id=qwen4-35b-a3b
     need_ram_gib=28 need_disk_gb=47 need_simd=0 need_gpus=2 ;;
   inkling2-mini)
-    # The artifact holds the text model and both drafters (DSpark, DFlash2): the released weights, not requantized.
+    # The artifact holds the text model, its vision tower (BF16, from the same checkpoint) and both
+    # drafters (DSpark, DFlash2): the released weights, not requantized.
     hf_repo=Feyd89/Inkling-2-Mini-NVFP4-capy-flash
     artifact=capy-flash-inkling2-mini-nvfp4.ninfer
     launcher=capy-serve-inkling2-mini.sh
@@ -215,12 +216,15 @@ if [ "$convert_model" = 1 ]; then
   cat <<EOF
 
 The $model artifact is not published yet: convert it from the checkpoint (Python 3.11 with PyTorch and
-NumPy; about half a minute on the CPU; 20.2 GB of checkpoint plus 19.7 GB), in a checkout of
+NumPy; about half a minute on the CPU; 20.2 GB of checkpoint plus 20.97 GB), in a checkout of
 https://github.com/$repo at $version (docs/weight-conversion.md):
 
   hf download thinkingmachines/Inkling-2-Mini --local-dir $dir/checkpoints/Inkling-2-Mini
+  hf download incoai/Inkling-2-Mini-DFlash2 --revision 4f9088ea66c21f2b99ed657d1941c306b03e84d2 \\
+    --local-dir $dir/checkpoints/Inkling-2-Mini-DFlash2
   python3 -m tools.convert --model $dir/checkpoints/Inkling-2-Mini --recipe inkling2_mini \\
-    --components text,mtp --device cpu --name inkling-2-mini --out $dir/models/$model/$artifact
+    --components text,mtp,vision,dflash2 --source dflash2=$dir/checkpoints/Inkling-2-Mini-DFlash2 \\
+    --device cpu --name inkling-2-mini --out $dir/models/$model/$artifact
 EOF
 fi
 cat <<EOF
@@ -236,6 +240,8 @@ $( case "$model" in 27b|27b-16gb) echo "
 (images: $dir/current/$launcher $dir/models/$model/$artifact --vision --vision-device 1 --max-vision-tokens 4096)
 (up to 1,048,576 tokens with the KV cache in RAM: NINFER_MAX_CONTEXT=1048576 $dir/current/$launcher $dir/models/$model/$artifact --kv-capacity 1048576 --kv-ram-active)" ;;
   inkling2-mini) echo "
+(images: NINFER_VISION=1 $dir/current/$launcher $dir/models/$model/$artifact; the artifact must carry the
+ vision component, and the launcher then reserves 196,608 tokens of context for the tower's ~1 GiB per board)
 (both drafters are on, same text; the DSpark drafter alone: NINFER_DRAFTER=1 $dir/current/$launcher $dir/models/$model/$artifact)
 (no drafter: NINFER_DRAFTER=0 $dir/current/$launcher $dir/models/$model/$artifact)
 (LoopCD, opt-in for agentic coding, 229,376 tokens of context: NINFER_LOOPCD=1 $dir/current/$launcher $dir/models/$model/$artifact)

@@ -1209,11 +1209,47 @@ int test_constrained_decoding() {
 
 } // namespace
 
+// The Inkling 2 reasoning family lowers the same media path as Qwen: a Messages body with two
+// image blocks and tools reaches PromptInput's parts in order, and the count_tokens parser of the
+// same body carries the same images (the count path must expand them too).
+int test_inkling2_image_translation() {
+    int failures                   = 0;
+    Json body                      = base_request();
+    body["model"]                  = "inkling-2-mini";
+    body["messages"][0]["content"] = Json::array(
+        {Json{{"type", "text"}, {"text", "compare"}},
+         Json{{"type", "image"},
+              {"source", Json{{"type", "base64"}, {"media_type", "image/png"}, {"data", "AAAA"}}}},
+         Json{{"type", "image"},
+              {"source", Json{{"type", "url"}, {"url", "https://example.test/b.png"}}}},
+         Json{{"type", "text"}, {"text", "and this"}}});
+    body["tools"] = Json::array(
+        {Json{{"name", "look"},
+              {"description", "look"},
+              {"input_schema", Json{{"type", "object"}, {"properties", Json::object()}}}}});
+    const AnthropicMessagesRequest parsed = parse(body);
+    failures += check(parsed.generation.media_item_count() == 2,
+                      "Inkling image blocks lost in the Messages envelope");
+    const ninfer::PromptInput input = prompt(parsed.generation);
+    failures += check(input.messages.size() == 1 && input.messages[0].parts.size() == 4 &&
+                          input.messages[0].parts[0].kind == ninfer::MessagePartKind::Text &&
+                          input.messages[0].parts[1].kind == ninfer::MessagePartKind::Media &&
+                          input.messages[0].parts[2].kind == ninfer::MessagePartKind::Media &&
+                          input.messages[0].parts[3].kind == ninfer::MessagePartKind::Text,
+                      "Inkling image blocks did not reach PromptInput in order");
+    const GenerationRequest counted =
+        parse_anthropic_count_tokens_request(body, limits()).generation;
+    failures += check(counted.media_item_count() == 2,
+                      "count_tokens dropped the images the Messages request carries");
+    return failures;
+}
+
 int main() {
     int failures = 0;
     failures += test_constrained_decoding();
     failures += test_envelope_and_field_policy();
     failures += test_message_normalization();
+    failures += test_inkling2_image_translation();
     failures += test_attribution_system_block();
     failures += test_tool_history();
     failures += test_tools();

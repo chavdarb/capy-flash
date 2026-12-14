@@ -3,6 +3,7 @@ set(ninfer_op_tests
   gelu
   silu_mul
   residual_add
+  scaled_residual_add
   sigmoid_mul
   rmsnorm
   rmsnorm_pack_tail
@@ -26,6 +27,7 @@ set(ninfer_op_tests
   allreduce
   allreduce_f32
   linear_split
+  linear_bias
   output_head_split
   proposal_head_split
   proposal_topk_split

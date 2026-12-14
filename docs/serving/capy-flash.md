@@ -3,8 +3,8 @@
 capy-flash serves four models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
 experts that do not fit in VRAM stay in host RAM and run on the CPU), the dense **Qwen3.8-27B**, on one or
 two 16 GB `sm_120` boards, **Qwen4-35B-A3B** (MoE, every routed expert resident on two 16 GB boards, Vision with `--vision`:
-[Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)) and **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; text only:
-[On Inkling 2 Mini](#on-inkling-2-mini)). The rest of this page is NInfer's general server reference; this section is what is
+[Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)) and **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; text and
+images, `NINFER_VISION=1`: [On Inkling 2 Mini](#on-inkling-2-mini)). The rest of this page is NInfer's general server reference; this section is what is
 specific to capy-flash: launchers, profiles, RAM, chat template, CPU threads and client setup.
 
 ## Launchers and profiles
@@ -21,12 +21,12 @@ the profile:
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
 | `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
-| `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (text only, one request at a time; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
+| `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` (text only) | `capy-serve-inkling2-mini.sh` (one request at a time; both drafters with `--spec auto`) | none (flags in the launcher) | 2 |
 
 RAM, disk and download size of each model: [Pick a model](../../README.md#pick-a-model).
 
 Launcher environment (defaults in brackets): `NINFER_HOST` (`127.0.0.1`), `NINFER_PORT` (`8080`),
-`NINFER_MAX_CONTEXT` (the profile's; `253952` for Inkling, `229376` there with `NINFER_LOOPCD=1` and both drafters, with `NINFER_PREFILL_CHUNK` `4096`), `NINFER_MODEL_ID` (`capy-flash` for Flash-Next, `qwen3.8-27b`
+`NINFER_MAX_CONTEXT` (the profile's; `253952` for Inkling, `229376` there with `NINFER_LOOPCD=1` and both drafters, `196608` with `NINFER_VISION=1`, `163840` with both, with `NINFER_PREFILL_CHUNK` `4096`), `NINFER_MODEL_ID` (`capy-flash` for Flash-Next, `qwen3.8-27b`
 for the 27B, `qwen4-35b-a3b` for Qwen4-35B-A3B, `inkling-2-mini` for Inkling),
 `NINFER_DEVICES` (`0,1`; `serve-flash-next.sh` switches to `flash-next-1gpu` when it holds one id),
 `NINFER_DEVICE` (`0`, `serve-27b-16gb.sh`), `NINFER_VISION=0` (the two 27B launchers: `--no-vision`) and
@@ -100,7 +100,11 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   `serve-27b-16gb.sh`) turn Vision on. It costs VRAM that would otherwise go to the KV pool. To turn it off:
   `NINFER_VISION=0` with the launchers, or `--no-vision` after the profile (it also drops the profile's
   `--vision-device` and `--max-vision-tokens`).
-- Inkling 2 Mini is text only: `--vision` stops the start.
+- Inkling 2 Mini supports images after you [build the vision artifact](#build-inkling-2-mini-with-vision) with
+  `tools/capy_flash/add_vision_inkling.py`. Set `NINFER_VISION=1` or pass `--vision` to the same launcher.
+  The tower's ~1 GiB per board comes from the context, so the
+  launcher reserves 196,608 tokens then (163,840 with LoopCD and both drafters). The ceiling is 4096 merged tokens
+  (`--max-vision-tokens` above it stops the start), and an image past it is refused, never resized.
 - The Flash-Next artifacts that `install.sh` downloads are text only, and the Flash-Next profiles leave Vision off.
 - The Qwen4-35B-A3B artifact carries its tower (Q8); `--profile 35b-a3b` leaves Vision off. Add `--vision --vision-device 1
   --max-vision-tokens 4096` after the artifact: the tower and its encoder workspace go on the second board.
@@ -279,6 +283,22 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
 ([Disk tier](options.md#disk-tier-of-the-context-cache)); a request's KV reservation is a lease that grows with its answer
 ([Start the server](start.md)).
 
+### Build Inkling 2 Mini with vision
+
+From the source checkout, activate a Python 3.11+ environment with PyTorch, NumPy, safetensors, and the Hugging
+Face CLI (`hf`). Allow **45 GB free** for both checkpoints and the 20.97 GB artifact.
+
+```bash
+python3 tools/capy_flash/add_vision_inkling.py
+~/capy-flash/current/capy-serve-inkling2-mini.sh --vision
+```
+
+The [build script](../weight-conversion.md#start-with-an-official-recipe) puts
+`capy-flash-inkling2-mini-nvfp4-vision.ninfer` and a `checkpoints/` subdirectory under
+`~/capy-flash/models/inkling2-mini-vision/`. Use `--dir DIR` for a different install root. The same
+vision-capable launcher selects the artifact and context default using the last `--vision` or `--no-vision`
+flag over `NINFER_VISION`; an explicit artifact path overrides file selection.
+
 ### On Inkling 2 Mini
 
 - Both GPUs hold half of the attention heads, half of the output head and every expert at half its intermediate width; nothing
@@ -295,6 +315,13 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   Without `--embedding-host` each GPU keeps its own 0.9 GB copy of the embedding: then 253,952 tokens fit with
   2048-token blocks (about 300 MiB free) and 4096-token blocks need a context of at most 229,376. Larger blocks
   prefill faster. A `--kv-capacity` that does not match it stops the start.
+- Images: an OpenAI `image_url` or Anthropic image part is decoded, cut into 40-px tiles and expanded to one prompt
+  token per tile (a 2560x2560 image is the 4096-token maximum), spliced into the prompt after the token embedding's
+  norm. The tower sits on one board (`--vision-device`, default rank 0). An image's content digest is part of the
+  reusable prefix: an unchanged image on a later turn resumes like text (a two-turn served conversation reused 45 of
+  56 prompt tokens), and a replaced image starts from the root. Measured on two RTX 5070 Ti at tp 2: vision + text
+  prefill 97 ms at 69 prompt tokens, 145 ms at 213, 301 ms at 597, 2.5 s at 4117 (the 16,385-row segment); text
+  decode 97.6-97.7 tok/s with vision off/on; one request to sixteen costs 1.35 GiB more per card.
 - Speculative decoding: the published artifact carries two drafters, and `--spec` picks one, both or none. Each
   proposes tokens that the model verifies in one pass; greedy and sampled requests both use them, and the text is
   the same with either drafter, both or none (at temperature 0, and with sampling for the same seed).

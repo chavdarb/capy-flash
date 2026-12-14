@@ -3,6 +3,7 @@
 #include "artifact/reader.h"
 #include "models/inkling2/load/bindings.h"
 #include "models/inkling2/load/expert_banks.h"
+#include "models/inkling2/load/processor_config.h"
 #include "models/inkling2/load/sharding.h"
 
 #include <array>
@@ -57,7 +58,13 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader, options.tp);
-    out->resources = loading::bind_resources(binder);
+    out->resources = loading::bind_resources(binder, out->config);
+    // The stored image processor config is checked against the tower's VisionConfig at load: the
+    // pad, normalization, patch and merge geometry and the image token the request-side image
+    // path applies (frontend/image.h) are the ones validated here.
+    if (out->config.vision) {
+        loading::check_processor_config(out->resources.processor_config_json, *out->config.vision);
+    }
     loading::Bindings bindings(binder);
     out->weights.text = loading::bind_text(bindings, out->config.text);
     if (out->config.draft) {
@@ -66,6 +73,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (out->config.dflash2) {
         out->weights.dflash2 =
             loading::bind_dflash2(bindings, *out->config.dflash2, out->config.text);
+    }
+    if (out->config.vision) {
+        out->weights.vision = loading::bind_vision(bindings, *out->config.vision);
     }
     loading::install_shard_resolver(binder, bindings.weights, out->config.text, options,
                                     out->config.draft ? &*out->config.draft : nullptr,

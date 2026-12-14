@@ -263,6 +263,18 @@ void launch_generic(const Tensor& positions, int rotary_dim, float theta, Tensor
         token_stride(k));
 }
 
+void launch_vision_axial(const Tensor& positions, float theta, Tensor* q, Tensor* k,
+                         cudaStream_t stream) {
+    const Tensor& sample = q != nullptr ? *q : *k;
+    const int tokens     = sample.ne[2];
+    rope_vision_axial_kernel<<<tokens, kAxialRopeThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(positions.data),
+        q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
+        k == nullptr ? nullptr : static_cast<__nv_bfloat16*>(k->data), tokens, token_stride(q),
+        token_stride(k), q == nullptr ? 0 : q->ne[1], k == nullptr ? 0 : k->ne[1], theta);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
 const TextRopeYarn* text_rope_yarn(int rotary_dim, float theta) {
@@ -295,6 +307,16 @@ void rope_single_launch(const Tensor& positions, int rotary_dim, float theta, Te
         launch_generic(positions, rotary_dim, theta, &x, nullptr, yarn, stream);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void rope_vision_axial_launch(const Tensor& positions, float theta, Tensor& q, Tensor& k,
+                              cudaStream_t stream) {
+    launch_vision_axial(positions, theta, &q, &k, stream);
+}
+
+void rope_vision_axial_single_launch(const Tensor& positions, float theta, Tensor& x,
+                                     cudaStream_t stream) {
+    launch_vision_axial(positions, theta, &x, nullptr, stream);
 }
 
 } // namespace ninfer::ops::detail

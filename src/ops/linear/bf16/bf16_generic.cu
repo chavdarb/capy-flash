@@ -7,6 +7,10 @@
 // capture and at tp 2 (each rank calls it on its own stream).
 //   T <= 16: GEMV, a warp (or 8 warps for short N) per output row, 8 tokens per grid row.
 //   T  > 16: 64x64 tiled WMMA (bf16 16x16x16, FP32 accumulators), zero-filled edges.
+// Both shapes have a fused-bias form (ops::linear's bias operand): the bias element of the output
+// row is added to the FP32 accumulator immediately before the single BF16 output cast, so the Op
+// is one rounding of (projection + bias) rather than linear-then-add_bias's two. The no-bias form
+// is a separate instantiation, so its instructions and bits do not change.
 #include "core/device.h"
 #include "ops/linear/bf16/bf16_launch.h"
 
@@ -38,11 +42,13 @@ __device__ __forceinline__ void unpack8(const uint4& v, float (&f)[8]) {
 }
 
 // WarpsPerRow warps share one output row (split K, reduced in shared memory); 256 threads.
-template <int WarpsPerRow>
+template <int WarpsPerRow, bool Bias>
 __global__ void __launch_bounds__(256)
     bf16_generic_gemv_kernel(const __nv_bfloat16* __restrict__ x,
-                             const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ out,
-                             int n, int k, int tokens, bool vectorized) {
+                             const __nv_bfloat16* __restrict__ w,
+                             const __nv_bfloat16* __restrict__ bias,
+                             __nv_bfloat16* __restrict__ out, int n, int k, int tokens,
+                             bool vectorized) {
     constexpr int kRows = 8 / WarpsPerRow;
     const int warp      = threadIdx.x >> 5;
     const int lane      = threadIdx.x & 31;
@@ -103,24 +109,32 @@ __global__ void __launch_bounds__(256)
         if (sub == 0 && lane < count && row < n) {
             float sum = 0.0F;
             for (int s = 0; s < WarpsPerRow; ++s) sum += partial[warp + s][lane];
+            if constexpr (Bias) { sum += __bfloat162float(bias[row]); }
             out[static_cast<std::size_t>(t0 + lane) * n + row] = __float2bfloat16(sum);
         }
     } else {
         if (lane == 0 && row < n) {
+            float row_bias = 0.0F;
+            if constexpr (Bias) { row_bias = __bfloat162float(bias[row]); }
 #pragma unroll
             for (int t = 0; t < kGemvTokens; ++t) {
-                if (t < count)
-                    out[static_cast<std::size_t>(t0 + t) * n + row] = __float2bfloat16(acc[t]);
+                if (t < count) {
+                    out[static_cast<std::size_t>(t0 + t) * n + row] =
+                        __float2bfloat16(acc[t] + row_bias);
+                }
             }
         }
     }
 }
 
 // One 64-row x 64-token tile per block, 4 warps of 32x32 (2x2 WMMA fragments).
+template <bool Bias>
 __global__ void __launch_bounds__(128)
     bf16_generic_gemm_kernel(const __nv_bfloat16* __restrict__ x,
-                             const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ out,
-                             int n, int k, int tokens, bool vectorized) {
+                             const __nv_bfloat16* __restrict__ w,
+                             const __nv_bfloat16* __restrict__ bias,
+                             __nv_bfloat16* __restrict__ out, int n, int k, int tokens,
+                             bool vectorized) {
     using namespace nvcuda;
     __shared__ __align__(32) __nv_bfloat16 a_tile[kTileRows * kTileLds];
     __shared__ __align__(32) __nv_bfloat16 b_tile[kTileTokens * kTileLds];
@@ -189,8 +203,9 @@ __global__ void __launch_bounds__(128)
         const int t = i / kTileRows;
         const int r = i % kTileRows;
         if (n0 + r < n && t0 + t < tokens) {
-            out[static_cast<std::size_t>(t0 + t) * n + n0 + r] =
-                __float2bfloat16(c_tile[t * kTileLdc + r]);
+            float value = c_tile[t * kTileLdc + r];
+            if constexpr (Bias) { value += __bfloat162float(bias[n0 + r]); }
+            out[static_cast<std::size_t>(t0 + t) * n + n0 + r] = __float2bfloat16(value);
         }
     }
 }
@@ -199,10 +214,14 @@ bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 0x
 
 } // namespace
 
-void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+namespace {
+
+template <bool Bias>
+void launch_bf16_generic_impl(const Tensor& x, const Weight& w, const __nv_bfloat16* bias,
+                              Tensor& out, cudaStream_t stream) {
     const int n = w.n, k = w.k, tokens = x.ne[1];
     if (n <= 0 || k <= 0 || tokens <= 0 || w.qdata == nullptr || x.data == nullptr ||
-        out.data == nullptr) {
+        out.data == nullptr || (Bias && bias == nullptr)) {
         throw std::invalid_argument("bf16 generic linear: invalid operands");
     }
     const auto* xp        = static_cast<const __nv_bfloat16*>(x.data);
@@ -214,21 +233,33 @@ void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStre
             static_cast<unsigned>((tokens + kGemvTokens - 1) / kGemvTokens);
         // Short outputs: 8 warps per row so that the grid still covers every SM.
         if (n < 4096) {
-            bf16_generic_gemv_kernel<8>
+            bf16_generic_gemv_kernel<8, Bias>
                 <<<dim3(static_cast<unsigned>(n), token_blocks), 256, 0, stream>>>(
-                    xp, wp, op, n, k, tokens, vectorized);
+                    xp, wp, bias, op, n, k, tokens, vectorized);
         } else {
-            bf16_generic_gemv_kernel<1>
+            bf16_generic_gemv_kernel<1, Bias>
                 <<<dim3(static_cast<unsigned>((n + 7) / 8), token_blocks), 256, 0, stream>>>(
-                    xp, wp, op, n, k, tokens, vectorized);
+                    xp, wp, bias, op, n, k, tokens, vectorized);
         }
     } else {
         const dim3 grid(static_cast<unsigned>((n + kTileRows - 1) / kTileRows),
                         static_cast<unsigned>((tokens + kTileTokens - 1) / kTileTokens));
         if (grid.y > 65535U) throw std::invalid_argument("bf16 generic linear: T too large");
-        bf16_generic_gemm_kernel<<<grid, 128, 0, stream>>>(xp, wp, op, n, k, tokens, vectorized);
+        bf16_generic_gemm_kernel<Bias>
+            <<<grid, 128, 0, stream>>>(xp, wp, bias, op, n, k, tokens, vectorized);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    launch_bf16_generic_impl<false>(x, w, nullptr, out, stream);
+}
+
+void launch_bf16_generic_bias(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
+                              cudaStream_t stream) {
+    launch_bf16_generic_impl<true>(x, w, static_cast<const __nv_bfloat16*>(bias.data), out, stream);
 }
 
 } // namespace ninfer::ops::detail

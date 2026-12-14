@@ -7,6 +7,7 @@ target_sources(ninfer_engine PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/execution.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/program_impl.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/vision_prefill.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/instance.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/engine_family.cpp"
 )

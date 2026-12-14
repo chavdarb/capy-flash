@@ -24,6 +24,10 @@ struct Resources {
     std::string_view tokenizer_config_json;
     std::string_view chat_template_jinja;
     std::string_view generation_config_json;
+    // The image processor config of the `vision` component (empty without it): the resource the
+    // converter stores with the tower (tools/convert/inkling2.py), cross-checked against the
+    // VisionConfig at load and read by the request-side image path (frontend/image.h).
+    std::string_view processor_config_json;
 };
 
 struct InstanceInfo {

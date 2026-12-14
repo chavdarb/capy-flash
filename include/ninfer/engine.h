@@ -83,9 +83,9 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
 
-    // The chat prompt of `input` (which must start in thinking and carry no media) followed by
-    // `appended` tokens, prepared to continue in content: tool declarations, cache identity and
-    // markers are those of the chat prompt. Used to close a reply that stopped inside thinking.
+    // The chat prompt of `input` (which must start in thinking) followed by `appended` tokens,
+    // prepared to continue in content: tool declarations, cache identity, media and markers are
+    // those of the chat prompt. Used to close a reply that stopped inside thinking.
     [[nodiscard]] PreparedPrompt prepare_continuation(PromptInput input,
                                                       std::span<const TokenId> appended,
                                                       const PreparationControl& control = {}) const;

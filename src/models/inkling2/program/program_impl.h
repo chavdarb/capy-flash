@@ -2,6 +2,7 @@
 
 #include "models/inkling2/program/drafter_choice.h"
 #include "models/inkling2/program/execution.h"
+#include "models/inkling2/program/vision_prefill.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/program/program.h"
 
@@ -43,6 +44,19 @@ struct SequenceLayout {
     // More than one lane: the Main KV page groups the lanes share (the plan's), each request
     // holding the pages of its positions from admission to release; 0 at one lane.
     std::uint32_t pool_pages = 0;
+    // Vision (--vision with the artifact's `vision` component): the per-item merged-token ceiling
+    // (--max-vision-tokens clamped to frontend::kMaximumVisionItemMergedTokens, the
+    // under-permission-only rule of frontend/image.h), the rank that holds the tower, and the
+    // dedicated per-rank Vision workspace: the encoding rank runs the tower in its encode peak
+    // (VisionEncoder::workspace_bytes at the ceiling) and hands the merged rows to the aligned
+    // region behind it; the other rank's region is the handoff alone (program/vision_prefill.h,
+    // the qwen startup plan of the same family). All included in fixed_bytes.
+    bool vision                          = false;
+    std::int32_t vision_rank             = 0;
+    std::uint32_t vision_max_merged      = 0;
+    std::int32_t vision_output_hidden    = 0; // the merger's text width: one merged row
+    std::size_t vision_encode_peak_bytes = 0;
+    VisionConfig vision_config; // valid when `vision`
 };
 
 struct SequencePlannerImpl {
@@ -58,17 +72,31 @@ struct SequencePlanImpl {
 };
 
 // Prefix identity of a token sequence: two independent 64-bit polynomial hashes per frontier.
+// An image item's content digest, grid and placeholder span are mixed into the chain at its run
+// start, so every frontier at or after the run depends on the image content; a text-only prompt's
+// chain carries no image record and is bit-identical to the token-only chain.
 using PrefixDigest                                = std::array<std::uint64_t, 2>;
 inline constexpr std::uint32_t kPrefixIdentityTag = 1;
 
-// digests[f] = digest of tokens[0..f).
+// digests[f] = digest of tokens[0..f), text only.
 [[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens);
+
+// The same chain with every image item mixed in at its run start. Images that start at the
+// prefix's end are mixed into its last frontier, so a checkpoint rebuilt from a resident prefix
+// equals the request plan at that frontier. Throws std::invalid_argument for an item without a
+// content digest or an empty/overlapping/unordered run list.
+[[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens,
+                                                       std::span<const VisionItem> images);
 
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     PreparedContextCache context_cache;
     ResolvedSamplingParameters sampling;
     std::vector<PrefixDigest> digests; // empty when the request may not reuse a prefix
+    // The prompt's images as the control machinery sees them (null for a text prompt); built at
+    // plan time, so an over-cap or malformed Vision prompt is refused before admission
+    // (program/vision_prefill.h).
+    std::shared_ptr<const VisionPromptPlan> vision_plan;
 };
 
 // Where an admission starts from: the root, or the resident sequence's endpoint or prompt anchor.
@@ -83,6 +111,10 @@ struct AdmissionCandidateImpl {
     std::uint64_t resident_generation = 0; // the source (or evicted) resident sequence
     // Root admission that evicts the catalogued resident sequence: its planning owner.
     std::optional<runtime::PlanningOwnerId> evicted_owner;
+    // The images the prefill of this suffix still has to encode (null for a text request or when
+    // the reused prefix covers every image); the control tables are built when the resource
+    // transaction publishes (program/vision_prefill.h).
+    std::optional<VisionPrefillPlan> vision;
 };
 
 struct CapturePressureCandidateImpl {};
@@ -122,6 +154,10 @@ public:
     [[nodiscard]] std::vector<runtime::CheckpointRecoveryAlternativeWork>
     checkpoint_recovery_work(const ContinuationHandle& owner,
                              runtime::CheckpointRef checkpoint) const;
+    // The work of rebuilding tokens [0, frontier) from the root: the token chunks and the images
+    // the frontier covers, which a root prefill would encode again (Vision items and patch rows).
+    // A text-only Program prices the tokens alone, exactly as before.
+    [[nodiscard]] runtime::PrefillWork rebuild_prefill_work(std::uint32_t frontier) const;
     [[nodiscard]] ReleaseResult release_continuation(ContinuationHandle&& continuation) noexcept;
     // The sealed copy of `candidate`; Program binds it to the current revision.
     [[nodiscard]] std::optional<AdmissionCandidate>
@@ -194,6 +230,15 @@ private:
         DrafterChoice drafters;         // with paired drafters (--spec auto): which proposes
         bool after_steps       = false; // the last decode step was an ordinary one
         std::uint32_t kv_pages = 0;     // pool pages the lane holds (more than one lane)
+        // A Vision request: the prepared prompt's data. The payload of its images is encoded and
+        // released through the execution's session, which holds a reference into this value: the
+        // lane outlives the session (release_lane drops the session with execution_->release
+        // before the lane resets). Null for a text request or when the reused prefix covers every
+        // image.
+        std::optional<PreparedPromptData> media_prompt;
+        // The prompt's image records (digest, grid, span), kept on the lane even when no suffix
+        // image is encoded, so finish() can catalogue the same identity for the next turn.
+        std::vector<VisionItem> vision_images;
         Clock::time_point started;
         Clock::time_point first_token;
     };
@@ -205,6 +250,10 @@ private:
         std::vector<TokenId> tokens;
         std::uint32_t executed = 0;
         std::uint32_t anchor   = 0;
+        // Every image of the resident prompt, in prompt order, with the content digest retained
+        // after payload release: checkpoint() rebuilds the frontier chain from these records and a
+        // reused base is compared against them.
+        std::vector<VisionItem> images;
     };
 
     struct OpenMaterialization {
@@ -246,13 +295,17 @@ private:
     [[nodiscard]] SequenceHandle handle_of(std::uint32_t lane) const noexcept;
     void bump_revision() noexcept;
     void release_lane(Lane& lane) noexcept;
-    [[nodiscard]] runtime::IdentityMaterializationAssessment
-    assessment(const runtime::RequestPlanSummary& summary) const;
     [[nodiscard]] bool resident_matches(const ContinuationHandle& handle) const noexcept;
     [[nodiscard]] CheckpointSummary checkpoint(runtime::CheckpointKind kind, std::uint32_t ordinal,
                                                std::uint32_t frontier) const;
     [[nodiscard]] ContinuationSummary resident_summary() const;
-    [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary) const;
+    // The scheduler quanta of a suffix: one per prefill chunk (the Vision session's chunk cap
+    // splits chunks at placeholder runs; `uses` empty for text) plus the decode rounds.
+    [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary,
+                                             std::span<const VisionUseSpan> uses) const;
+    [[nodiscard]] runtime::IdentityMaterializationAssessment
+    assessment(const runtime::RequestPlanSummary& summary, std::uint64_t vision_items,
+               std::uint64_t vision_patches) const;
 
     SequencePlanImpl plan_;
     std::unique_ptr<ProgramExecution> execution_;

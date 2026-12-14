@@ -2,6 +2,7 @@
 #include "ops/linear/bf16/bf16_shapes.h"
 #include <array>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -50,6 +51,13 @@ Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t
     throw std::invalid_argument("bf16 linear: unsupported shape");
 }
 
+bool bf16_shape_registered(std::int32_t n, std::int32_t k) {
+    for (const auto& entry : kShapes) {
+        if (entry.n == n && entry.k == k) return true;
+    }
+    return false;
+}
+
 Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy) {
     if (!valid_linear_policy(policy))
         throw std::invalid_argument("bf16 linear: unsupported policy");
@@ -59,5 +67,15 @@ Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, Li
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                    cudaStream_t stream) {
     select_bf16_launch(weight.n, weight.k, x.ne[1], policy)(x, weight, out, stream);
+}
+
+void bf16_bias_dispatch(const Tensor& x, const Weight& weight, const Tensor& bias, Tensor& out,
+                        cudaStream_t stream) {
+    if (bf16_shape_registered(weight.n, weight.k)) {
+        throw std::invalid_argument("linear: the fused bias operand has no registered BF16 [" +
+                                    std::to_string(weight.n) + "," + std::to_string(weight.k) +
+                                    "] A16 route (the tuned route stores no bias)");
+    }
+    launch_bf16_generic_bias(x, weight, bias, out, stream);
 }
 } // namespace ninfer::ops::detail

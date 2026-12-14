@@ -60,13 +60,30 @@ struct CausalAttentionExecutionEnvelope {
 /**
  * Packed block-diagonal dense, non-causal attention over equal-length segments.
  *
- * The registered profile is D=72, Hq=Hkv=16, scale=1/sqrt(72). q/k/v are BF16 [72,16,T]
- * with contiguous feature and head dimensions; their token stride may be padded. out is contiguous
- * BF16 [72,16,T]. T is divisible by segment_length and consecutive ranges
+ * Two profiles are registered:
+ *
+ * - D=72, Hq=Hkv=16, scale=1/sqrt(72) (Qwen3.8 vision).
+ * - D=64, Hq=Hkv=16, scale=0.125 = 1/sqrt(64) (Inkling 2 Mini vision; the oracle uses
+ *   head_dim**-0.5). The caller launches one image per call, so each launch carries equal
+ *   segments; a full-image launch uses segment_length = 1 + sub-patches including the CLS row.
+ *
+ * q/k/v are BF16 [D,16,T] with contiguous feature and head dimensions; their token stride may be
+ * padded. out is contiguous BF16 [D,16,T]. T is divisible by segment_length and consecutive ranges
  * [s*segment_length,(s+1)*segment_length) are independent segments: each query attends every key
  * of its segment and no score crosses a segment boundary. q/k/v/out are mutually non-overlapping,
  * inputs are unchanged, out is completely overwritten, and the Op has no persistent state side
  * effect or transient workspace.
+ *
+ * The shared numerical contract above applies. The Inkling 2 target is the pinned SDPA form of
+ * the committed golden (tools/inkling2_vision/README.md answer (g) records the measurements):
+ * BF16 inputs and output, FP32 scores, exponents rounded to BF16 before the P*V multiply, FP32
+ * denominator and FP32-accumulated P*V. On the pinned CPU torch the golden's SDPA selects its
+ * flash backend; FP32 probabilities and the eager BF16-normalized-probability form are both
+ * observably different functions and are not the target. Both profiles are one flash kernel at
+ * their padded head dimension (128 for D=72, 64 for D=64;
+ * src/ops/softmax_attention/dense/packed/kernel.cuh), and the D=64 fixture in
+ * tests/ops/softmax_attention/packed.cpp separates all three forms from the FP64 dense
+ * mathematics.
  */
 void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               AttentionHeadGeometry geometry, float scale,

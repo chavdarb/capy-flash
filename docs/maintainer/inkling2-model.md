@@ -21,7 +21,7 @@ The upstream authority is the Transformers implementation `models/inkling2_loop`
 
 | Supported | Not supported |
 |---|---|
-| Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer-perplexity`) | Vision (`--vision` is refused at startup) |
+| Text generation and CausalScoring, and image generation (text + image prompts) through the public Engine (`ninfer-serve`, `ninfer-perplexity` for text) | Video; images in CausalScoring; an image past the 4096-merged-token ceiling (refused, never resized) |
 | `--tp 1` and `--tp 2`; the released model's weights need two 16 GB boards, synthetic checkpoints run at either width | `--kv-dtype` other than `bf16` |
 | Speculative decoding (off by default in the server; `capy-serve-inkling2-mini.sh` passes `--spec auto --draft-tokens 3`) with the checkpoint's DSpark drafter (artifact component `mtp`): `--spec mtp --draft-tokens K`, or with a DFlash2 drafter (component `dflash2`): `--spec dflash2 --draft-tokens K`, or with both and the one that proposes (or none) chosen every round: `--spec auto --draft-tokens K`; on greedy and sampled rows | `--lm-head-draft`, `--adaptive-draft` |
 | One request at a time by default (`--max-concurrency 1`); `--max-concurrency 2` to `16` with `--no-prefix-reuse` decodes the active requests together ([Several requests](#several-requests)) | More than 16 requests at a time; the context cache with more than one |
@@ -310,6 +310,21 @@ the convolutions' kernel projections and the selector's hidden projection (BF16)
 `mlp/gate|up` per layer. At tp 2 its layers split like DSpark's; the feature projection, norms,
 convolutions and selector are replicated.
 
+### The vision component
+
+`--components ...,vision` stores the checkpoint's 422 `model.visual.*` tensors BF16 verbatim plus
+the 13-member `vision_config` (23 layers, hidden 1024, 16 heads of width 64, MLP ratio 4, native
+patch 20, adapter merge 2, position grid 32, projector 4096, text width 2304) and the checkpoint's
+`processor_config.json` as a component resource. `parse_vision_config` checks the geometry this
+implementation runs (head width 64, one frame, the 40-px tile implied by 20-px patches merged 2x2,
+fused erf-GELU, no projector bias, theta 10000) and `plan_load` binds every `vision/` name,
+refusing a missing or unexpected one. At tp 2 the tower lives on one rank (`--vision-device`,
+default rank 0) and only its weights, its encode workspace and the merged-row handoff exist there;
+the other rank holds the handoff buffer alone. The tower's Ops are the shared `linear` (with the
+fused-bias operand), `scaled_residual_add`, the D=64 axial RoPE, the D=64 packed attention (BF16
+exponentials, as its header states) and `vision_pos_embed_add`; their contracts and qualification
+live in [`op-development.md`](op-development.md) and `include/ninfer/ops/`.
+
 ### Regenerating and checking an artifact
 
 `inkling2_mini` is an official recipe (`tools/convert/official_recipes.py`, which delegates to
@@ -323,7 +338,9 @@ python3 -B tools/ref_ink/check_conversion.py --checkpoint /path/to/Inkling-2-Min
   --artifact models/capy-flash-inkling2-mini-nvfp4.ninfer --report check.json
 ```
 
-`--components` is `text` (the default) or `text,mtp`. The converter refuses an existing output or
+`--components` is `text` (the default), `text,mtp`, `text,mtp,dflash2` or `text,mtp,vision,dflash2`
+(the local vision build; the vision component reads the same checkpoint's `model.visual.*`). The
+converter refuses an existing output or
 report path. `check_conversion.py` runs with the Transformers of the Inkling 2 implementation and
 compares the artifact with the reference's own load-time transforms: MXFP8 layers must be
 bit-identical, NVFP4 layers report the distance to the reference's BF16-rounded weights, dense
@@ -440,6 +457,26 @@ instead one decode token of each of `rows` sequences (column b is batch row b, o
 [Vu, n] and, when given, `capped` FP32 [Vu, n] on rank 0. A `ForwardTap` receives
 teacher-forcing points (visit outputs and internal parts, routing ids and weights) and, at tp 2,
 both ranks' copies of each replicated value.
+
+### Images
+
+The request front end (`frontend/image.h`, `frontend/processor.h`) decodes one PNG/JPEG/WebP
+through the house decoder, refuses a format or an image past `--max-vision-tokens` (the model
+ceiling is 4096; nothing is resized), cuts the image into ceil(h/40) x ceil(w/40) tiles, pads the
+bottom and right with -1 on the 0-255 scale, normalizes with the one fused `RN32((v-127.5)/127.5)`
+and packs the tower's row order; `prepare_image_item` is the payload core. The chat template
+renders one image placeholder per part, and the front end expands each to its merged-token run
+(`expand_image_placeholders`, one token per tile), refusing any other arrangement. The Program's
+`VisionPrefillPlan` slices the prompt at run starts; `VisionPrefillSession`
+(`program/vision_prefill.h`) encodes an item lazily on its first chunk, hands the merged rows to
+the receiving rank over host memory (no P2P) and splices them into the normed token embedding
+(embed -> norm -> scatter: the visual vectors bypass the norm). Host payloads are released once
+the tower consumed them. The image's SHA-256 (canonical BF16 bytes plus grid and span,
+`frontend/digest.h`) is mixed into the prefix chain at its run start, so a later turn reuses the
+columns only for the same image and a replaced image starts from the root
+(`vision_prefix_admits`); a checkpoint frontier inside an image run is refused because the session
+encodes whole items. Decode is text-only: the tower runs during prefill, and speculative rounds
+read the visual columns like any other.
 
 ### Routes and bits
 

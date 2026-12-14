@@ -1,6 +1,7 @@
 #include "models/inkling2/frontend/frontend.h"
 
 #include "models/inkling2/frontend/chat_template.h"
+#include "models/inkling2/frontend/image.h"
 #include "models/inkling2/frontend/prepared_prompt.h"
 #include "models/inkling2/frontend/prompt_layout.h"
 #include "models/inkling2/frontend/tokenizer.h"
@@ -50,6 +51,57 @@ std::uint32_t checked_token_count(std::size_t count) {
         throw std::overflow_error("prompt token count exceeds uint32_t");
     }
     return static_cast<std::uint32_t>(count);
+}
+
+[[noreturn]] void throw_image_error(const fi::ImageError& error) {
+    switch (error.kind()) {
+    case fi::ImageErrorKind::BudgetExceeded:
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded, error.what());
+    case fi::ImageErrorKind::InvalidMedia:
+        throw RequestError(RequestErrorKind::InvalidMedia, error.what());
+    }
+    throw std::logic_error("unknown image error kind");
+}
+
+// The prompt's image parts in message order, refusing everything this front end cannot represent:
+// media without --vision, video, media outside user and tool messages (the template's rule), empty
+// bytes, and an encoded aggregate past the prompt media budget. Client media reach the model only
+// through this path.
+std::vector<const OwnedMedia*> image_parts(const std::vector<ChatMessage>& messages,
+                                           bool vision_enabled) {
+    std::vector<const OwnedMedia*> images;
+    std::size_t encoded_bytes = 0;
+    for (const ChatMessage& message : messages) {
+        for (const MessagePart& part : message.parts) {
+            if (part.kind != MessagePartKind::Media) { continue; }
+            if (!vision_enabled) {
+                throw std::invalid_argument("Vision is disabled for this Engine");
+            }
+            if (part.media.kind != MediaKind::Image) {
+                throw RequestError(RequestErrorKind::InvalidMedia,
+                                   "Inkling 2 does not accept video input");
+            }
+            if (message.role != ChatRole::User && message.role != ChatRole::Tool) {
+                throw RequestError(RequestErrorKind::InvalidMedia,
+                                   "image content is only supported for user and tool messages");
+            }
+            if (part.media.bytes.empty()) {
+                throw RequestError(RequestErrorKind::InvalidMedia, "image input contains no bytes");
+            }
+            if (part.media.bytes.size() > kMaximumPromptMediaBytes - encoded_bytes) {
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                   "the prompt's encoded images exceed the media budget of " +
+                                       std::to_string(kMaximumPromptMediaBytes) + " bytes");
+            }
+            encoded_bytes += part.media.bytes.size();
+            images.push_back(&part.media);
+        }
+    }
+    return images;
+}
+
+double seconds_since(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
 std::string read_text_file(const std::filesystem::path& path) {
@@ -142,9 +194,21 @@ public:
                                      .generation_config_json = resources.generation_config_json})),
           layout(fi::layout_tokens(*tokenizer)),
           sampling(sampling_defaults_from(resources.generation_config_json)),
-          max_context(options.max_context) {
+          max_context(options.max_context), vision(options.vision_enabled),
+          vision_config(resources.vision ? std::optional<VisionConfig>(*resources.vision)
+                                         : std::nullopt),
+          max_item_vision_tokens(options.max_item_vision_tokens) {
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
+        }
+        if (vision && !vision_config) {
+            throw std::invalid_argument(
+                "Vision is enabled but the artifact has no vision component");
+        }
+        if (max_item_vision_tokens == 0 ||
+            max_item_vision_tokens > fi::kMaximumVisionItemMergedTokens) {
+            throw std::invalid_argument(
+                "frontend max_item_vision_tokens must be in [1, the registered per-item bound]");
         }
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
@@ -165,6 +229,17 @@ public:
         thinking_control = std::make_shared<const std::vector<TokenId>>(std::move(control));
     }
 
+    // Decodes, tiles and packs every image part, then expands the rendered prompt's one
+    // placeholder per image into that image's merged-token run and fills the prompt's items,
+    // payloads and image statistics. Image refusals become RequestError (BudgetExceeded or
+    // InvalidMedia), and the control is checked between images.
+    void prepare_images(PreparedPromptData& result, std::span<const OwnedMedia* const> images,
+                        const PreparationControl& control) const;
+    // The tile grid of every image part, decoding each only for its dimensions: count_tokens needs
+    // the same geometry as preparation without building any payload.
+    [[nodiscard]] std::vector<fi::VisionGrid> image_grids(std::span<const OwnedMedia* const> images,
+                                                          const PreparationControl& control) const;
+
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::LayoutTokens layout;
@@ -172,7 +247,81 @@ public:
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
     std::uint32_t max_context = 0;
+    bool vision               = false;
+    std::optional<VisionConfig> vision_config;
+    std::uint32_t max_item_vision_tokens = 0;
 };
+
+void Frontend::Impl::prepare_images(PreparedPromptData& result,
+                                    std::span<const OwnedMedia* const> images,
+                                    const PreparationControl& control) const {
+    const VisionConfig& config = *vision_config;
+    const auto started         = Clock::now();
+    std::vector<fi::VisionGrid> grids;
+    grids.reserve(images.size());
+    std::vector<std::shared_ptr<const PreparedMediaPayload>> payloads;
+    payloads.reserve(images.size());
+    std::size_t encoded_bytes   = 0;
+    std::uint64_t raw_patches   = 0;
+    std::uint64_t vision_tokens = 0;
+    std::size_t patch_bytes     = 0;
+    for (const OwnedMedia* image : images) {
+        check_preparation_control(control, "image preparation");
+        fi::PreparedPatches patches;
+        try {
+            patches = fi::prepare_encoded_image(config, image->bytes, max_item_vision_tokens,
+                                                kMaximumPromptMediaBytes);
+        } catch (const fi::ImageError& error) { throw_image_error(error); }
+        auto bits    = patches.bf16_bits();
+        auto payload = std::make_shared<PreparedMediaPayload>(
+            std::make_unique<std::uint16_t[]>(bits.size()), bits.size());
+        std::copy(bits.begin(), bits.end(), payload->patches.get());
+        encoded_bytes += image->bytes.size();
+        raw_patches += patches.values.size() / patches.features;
+        vision_tokens += fi::merged_token_count(patches.grid);
+        patch_bytes += payload->patch_elements * sizeof(std::uint16_t);
+        grids.push_back(patches.grid);
+        payloads.push_back(std::move(payload));
+    }
+    // The template holds one placeholder per image part; expansion binds each to its image's
+    // merged run in prompt order, and image_token_runs re-checks the arrangement against the ids.
+    result.image_placeholder_token = layout.image_placeholder;
+    result.token_ids =
+        fi::expand_image_placeholders(result.token_ids, result.image_placeholder_token, grids);
+    const std::vector<fi::ImageTokenRun> runs =
+        fi::image_token_runs(result.token_ids, result.image_placeholder_token, grids);
+    result.vision_items.reserve(grids.size());
+    for (std::size_t index = 0; index < grids.size(); ++index) {
+        result.vision_items.push_back(
+            VisionItem{.grid        = grids[index],
+                       .token_begin = checked_token_count(runs[index].token_begin),
+                       .token_count = checked_token_count(runs[index].token_count)});
+    }
+    result.media_payloads        = std::move(payloads);
+    result.prepare.media_items   = images.size();
+    result.prepare.media_bytes   = encoded_bytes;
+    result.prepare.raw_patches   = raw_patches;
+    result.prepare.vision_tokens = vision_tokens;
+    result.prepare.patch_bytes   = patch_bytes;
+    result.prepare.media_seconds += seconds_since(started);
+}
+
+std::vector<fi::VisionGrid> Frontend::Impl::image_grids(std::span<const OwnedMedia* const> images,
+                                                        const PreparationControl& control) const {
+    const VisionConfig& config = *vision_config;
+    std::vector<fi::VisionGrid> grids;
+    grids.reserve(images.size());
+    for (const OwnedMedia* image : images) {
+        check_preparation_control(control, "image inspection");
+        try {
+            const fi::DecodedImage decoded =
+                fi::decode_image(config, image->bytes, max_item_vision_tokens);
+            grids.push_back(fi::image_grid_within_cap(config, decoded.height, decoded.width,
+                                                      max_item_vision_tokens));
+        } catch (const fi::ImageError& error) { throw_image_error(error); }
+    }
+    return grids;
+}
 
 PreparedPrompt::PreparedPrompt() noexcept = default;
 
@@ -190,13 +339,20 @@ PromptSummary PreparedPrompt::summary() const {
     // its length), so the Engine treats the turn as thinking.
     return PromptSummary{.starts_in_reasoning = data_->starts_in_reasoning,
                          .prompt_tokens       = checked_token_count(data_->token_ids.size()),
-                         .has_media           = false};
+                         .has_media           = data_->has_media()};
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
     if (data_ == nullptr) { return {}; }
-    return PromptPreparationStats{.seconds          = data_->prepare.seconds,
-                                  .tokenize_seconds = data_->prepare.tokenize_seconds};
+    return PromptPreparationStats{.seconds                       = data_->prepare.seconds,
+                                  .media_preprocess_seconds      = data_->prepare.media_seconds,
+                                  .media_preprocess_work_seconds = data_->prepare.media_seconds,
+                                  .tokenize_seconds              = data_->prepare.tokenize_seconds,
+                                  .media_items                   = data_->prepare.media_items,
+                                  .media_bytes                   = data_->prepare.media_bytes,
+                                  .raw_patches                   = data_->prepare.raw_patches,
+                                  .vision_tokens                 = data_->prepare.vision_tokens,
+                                  .patch_bytes                   = data_->prepare.patch_bytes};
 }
 
 std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
@@ -217,6 +373,21 @@ PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
     return std::move(*data);
 }
 
+void PreparedPromptData::compute_vision_content_digests() {
+    if (vision_items.size() != media_payloads.size()) {
+        throw std::logic_error("prepared Vision prompt has no one-to-one payload slots");
+    }
+    for (std::size_t index = 0; index < vision_items.size(); ++index) {
+        const auto& payload = media_payloads[index];
+        if (!payload || payload->patches == nullptr) {
+            throw std::logic_error("Vision payload was released before its content digest");
+        }
+        VisionItem& item    = vision_items[index];
+        item.content_digest = frontend::vision_content_digest(payload->span(), item.grid,
+                                                              item.token_begin, item.token_count);
+    }
+}
+
 Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 Frontend::Frontend(const Frontend&)                = default;
@@ -231,9 +402,10 @@ Frontend make_frontend(const FrontendResources& resources, FrontendOptions optio
 
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
     check_preparation_control(control);
-    const auto start                = Clock::now();
-    auto prepared                   = std::make_unique<PreparedPromptData>();
-    PreparedPromptData& result      = *prepared;
+    const auto start                            = Clock::now();
+    auto prepared                               = std::make_unique<PreparedPromptData>();
+    PreparedPromptData& result                  = *prepared;
+    const std::vector<const OwnedMedia*> images = image_parts(input.messages, impl_->vision);
     const fi::RenderedChat rendered = impl_->chat_template.render(input.messages, input.options);
     check_preparation_control(control, "chat template");
     const auto tokenize_started = Clock::now();
@@ -252,6 +424,17 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                 .size();
         throw_context_length_exceeded(counted, impl_->max_context, counted > bound);
     }
+    if (!images.empty()) {
+        impl_->prepare_images(result, images, control);
+        // The images' runs replace their one placeholder each, so the expanded prompt is the
+        // length the Engine sees; the text-only check above could not see that growth.
+        if (result.token_ids.size() > impl_->max_context) {
+            throw_context_length_exceeded(result.token_ids.size(), impl_->max_context);
+        }
+        // The image content identity is sealed here, while every patch payload still exists: the
+        // digest stays with the VisionItem after the prefill session releases the payload.
+        result.compute_vision_content_digests();
+    }
     result.layout                  = fi::inspect_prompt_layout(result.token_ids, input.messages,
                                                                !input.options.tool_jsons.empty(), impl_->layout);
     result.starts_in_reasoning     = true;
@@ -264,11 +447,19 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     check_preparation_control(control);
+    const std::vector<const OwnedMedia*> images = image_parts(input.messages, impl_->vision);
     const fi::RenderedChat rendered = impl_->chat_template.render(input.messages, input.options);
-    const auto count                = checked_token_count(
-        impl_->tokenizer->encode(rendered.text, {}, rendered.literal_spans).size());
+    std::vector<TokenId> token_ids =
+        impl_->tokenizer->encode(rendered.text, {}, rendered.literal_spans);
     check_preparation_control(control, "tokenization");
-    return count;
+    if (!images.empty()) {
+        // The same geometry, caps and placeholder expansion preparation applies, so the counted
+        // prompt equals the prompt a generation request would carry.
+        const std::vector<fi::VisionGrid> grids = impl_->image_grids(images, control);
+        token_ids =
+            fi::expand_image_placeholders(token_ids, impl_->layout.image_placeholder, grids);
+    }
+    return checked_token_count(token_ids.size());
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,

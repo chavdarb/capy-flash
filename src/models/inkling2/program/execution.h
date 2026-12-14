@@ -16,6 +16,7 @@ struct ExecutionContext;
 namespace ninfer::models::inkling2 {
 
 struct TpTransportStatus;
+struct PreparedPromptData;
 
 namespace execution {
 class Parameters;
@@ -24,6 +25,7 @@ class Parameters;
 namespace detail {
 
 struct SequenceLayout;
+struct VisionPrefillPlan;
 
 // With paired drafters: what one fed ordinary step and one round of each drafter (DSpark, DFlash2)
 // took at startup at context `position`, from the captured graphs (median of a few after two).
@@ -68,11 +70,38 @@ public:
     // the image's frontier are written before they are read.
     virtual void save_image(std::uint32_t lane)    = 0;
     virtual void restore_image(std::uint32_t lane) = 0;
-    // Runs tokens [position, position + tokens.size()) of the lane through the forward. With
-    // `select`, returns the token chosen from the logits of the last one.
+    // Runs tokens [position, position + tokens.size()) of the forward of the lane. With a Vision
+    // session attached, the run is the session's chunk: capped at the next placeholder run, with
+    // the encoded item spliced over its columns; tokens.size() never exceeds prefill_chunk_limit.
+    // With `select`, returns the token chosen from the logits of the last one.
     [[nodiscard]] virtual std::optional<TokenId>
     prefill(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
             const ResolvedSamplingParameters* select) = 0;
+    // The chunk the lane's prefill takes at `position`: `nominal` capped at the start of the next
+    // placeholder run of the lane's Vision session (encoding that run if this is its first chunk),
+    // `nominal` with no session. Idempotent for the same `position`; the following prefill() of
+    // the same range consumes the prepared chunk without re-encoding.
+    [[nodiscard]] virtual std::uint32_t
+    prefill_chunk_limit(std::uint32_t lane, std::uint32_t position, std::uint32_t nominal) = 0;
+    // Publish a Vision request on the lane: the session encodes each suffix item lazily, into the
+    // execution's Vision workspaces, for that lane's prefill calls. Replaces any earlier session
+    // (the Program attaches it when the resource transaction publishes, with a plan whose control
+    // tables are built); the lane's release drops it. `prompt` must outlive the session: the
+    // session releases the encoded items' host payloads through it.
+    virtual void set_vision(std::uint32_t lane, PreparedPromptData& prompt,
+                            VisionPrefillPlan plan) = 0;
+    // The host patch payloads of the items this lane's session has already encoded are no longer
+    // needed (the tower consumed them): drop them. No-op without a session. Throws
+    // std::logic_error only on a session index no encode path can produce
+    // (VisionPrefillSession::release_encoded_payloads).
+    virtual void release_vision_payloads(std::uint32_t lane) = 0;
+    // The lane's prompt completed: drop its Vision session (the merged rows in the shared
+    // handoff are dead once the last splice ran). No-op without one.
+    virtual void clear_vision(std::uint32_t lane) noexcept = 0;
+    // The Vision encoders' cumulative elapsed time for the lane's session, seconds; zero with no
+    // session or a lane without one. The prefill timing subtracts its growth from the chunk's wall
+    // clock, so `prefill_seconds` and `vision_seconds` do not double count the tower.
+    [[nodiscard]] virtual double vision_elapsed_seconds(std::uint32_t lane) const = 0;
     // Runs the lane's committed tokens not yet executed (the last generated one, after forced
     // control tokens all of them) from `position` and returns the token chosen from the logits of
     // the last; `generated` are the lane's committed output tokens (the penalties' counts).
