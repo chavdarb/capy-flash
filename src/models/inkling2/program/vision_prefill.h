@@ -133,13 +133,16 @@ struct VisionChunk {
                                                   const VisionConfig& config,
                                                   std::uint32_t max_merged_tokens);
 
-// Whether the image records admit reusing `frontier` tokens of the resident sequence: every run
-// the frontier covers (end <= frontier) appears in `resident_images` at the same item position with
-// the same content digest, grid and placeholder span, and no run is split by the frontier
+// Whether the image records admit reusing `frontier` tokens of the resident sequence: the prompt
+// covers exactly as many image runs as the resident does below the frontier, each with the same
+// content digest, grid and placeholder span, and no run is split by the frontier
 // (begin < frontier < end), which the session cannot express because it encodes whole items. A
-// text-only prompt covers and splits nothing and is admitted trivially; an image run starting
-// exactly at the frontier is not covered yet. This is the image part of admission's base
-// comparison: a false answer refuses the source rather than reaching vision_uses's named refusals.
+// prompt that covers no image covers nothing and is admitted only for a resident that also covers
+// none: token ids alone cannot say whether a placeholder run holds image columns, so a token-level
+// prompt (prepare_tokens, which carries no image records) never reuses an image-bearing resident. A
+// text-only prompt on both sides is admitted trivially; an image run starting exactly at the
+// frontier is not covered yet. This is the image part of admission's base comparison: a false
+// answer refuses the source rather than reaching vision_uses's named refusals.
 [[nodiscard]] bool vision_prefix_admits(const PreparedPromptData& prompt,
                                         std::span<const VisionItem> resident_images,
                                         std::uint32_t frontier) noexcept;

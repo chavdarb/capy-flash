@@ -509,8 +509,10 @@ void contract(const ink::Frontend& frontend) {
         image.messages.push_back(
             {.role = ChatRole::User, .parts = {{.kind = ninfer::MessagePartKind::Media}}});
         (void)frontend.prepare(image);
-    } catch (const std::invalid_argument&) { media = true; }
-    check(media, "media accepted");
+    } catch (const std::invalid_argument& error) {
+        media = std::string(error.what()).find("Vision is disabled") != std::string::npos;
+    }
+    check(media, "media accepted without vision enabled");
     bool invalid = false;
     try {
         (void)frontend.prepare_tokens({1, 2, 999'999});

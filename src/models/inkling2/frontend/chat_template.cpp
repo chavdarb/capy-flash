@@ -38,19 +38,24 @@ Json history_tool_arguments(const ToolCall& call) {
     return arguments;
 }
 
+Json message_content(const MessagePart& part) {
+    // Media parts reach the template as its image type: it renders the image placeholder, and the
+    // front end replaces that placeholder with the image's merged-token run.
+    if (part.kind == MessagePartKind::Media) { return Json{{"type", "image"}}; }
+    return Json{{"type", "text"}, {"text", part.text}};
+}
+
 Json message_value(const ChatMessage& message) {
     Json value{{"role", role_name(message.role)}};
-    for (const MessagePart& part : message.parts) {
-        if (part.kind != MessagePartKind::Text) {
-            throw std::invalid_argument("the Inkling 2 frontend does not accept media input yet");
-        }
-    }
-    if (message.parts.size() <= 1) {
+    // One text part keeps the template's string-content branch; anything else (several parts, or a
+    // media part) renders as the template's list branch, one block per part.
+    if (message.parts.size() <= 1 &&
+        (message.parts.empty() || message.parts.front().kind == MessagePartKind::Text)) {
         value["content"] = message.parts.empty() ? std::string() : message.parts.front().text;
     } else {
         value["content"] = Json::array();
         for (const MessagePart& part : message.parts) {
-            value["content"].push_back({{"type", "text"}, {"text", part.text}});
+            value["content"].push_back(message_content(part));
         }
     }
     if (!message.reasoning_content.empty()) {

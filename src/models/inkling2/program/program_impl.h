@@ -154,6 +154,10 @@ public:
     [[nodiscard]] std::vector<runtime::CheckpointRecoveryAlternativeWork>
     checkpoint_recovery_work(const ContinuationHandle& owner,
                              runtime::CheckpointRef checkpoint) const;
+    // The work of rebuilding tokens [0, frontier) from the root: the token chunks and the images
+    // the frontier covers, which a root prefill would encode again (Vision items and patch rows).
+    // A text-only Program prices the tokens alone, exactly as before.
+    [[nodiscard]] runtime::PrefillWork rebuild_prefill_work(std::uint32_t frontier) const;
     [[nodiscard]] ReleaseResult release_continuation(ContinuationHandle&& continuation) noexcept;
     // The sealed copy of `candidate`; Program binds it to the current revision.
     [[nodiscard]] std::optional<AdmissionCandidate>

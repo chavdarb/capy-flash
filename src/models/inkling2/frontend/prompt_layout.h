@@ -35,6 +35,8 @@ struct LayoutTokens {
     int message_system = -1;
     int end_message    = -1;
     int end_sampling   = -1;
+    // The image placeholder every rendered image part holds once (kImagePlaceholder).
+    int image_placeholder = -1;
 };
 
 [[nodiscard]] LayoutTokens layout_tokens(const Tokenizer& tokenizer);
@@ -63,6 +65,17 @@ struct ImageTokenRun {
     std::size_t token_count = 0; // the image's merged token count
     std::size_t item_index  = 0; // which image of `images` it belongs to
 };
+
+// Expands every image's single placeholder into its grid's merged-token run, in prompt order: the
+// rendered chat holds one placeholder per image part (the checkpoint template emits exactly that),
+// and the reference processor replaces each one by `merged_token_count(grid)` copies
+// (`Inkling2Processor.replace_image_token`). The ids are the tokenizer's output, so a placeholder
+// inside client text is ordinary text and never reaches this function. Throws
+// std::invalid_argument when the placeholder count differs from `images.size()`, when a grid is
+// not single-frame, or when the result would overflow the token-count domain.
+[[nodiscard]] std::vector<TokenId> expand_image_placeholders(std::span<const TokenId> ids,
+                                                             std::int32_t placeholder,
+                                                             std::span<const VisionGrid> images);
 
 // The runs of the `placeholder` token of `ids`, paired with `images` in prompt order: every image
 // has exactly one nonempty run, the runs are ordered and disjoint, and every run holds exactly its

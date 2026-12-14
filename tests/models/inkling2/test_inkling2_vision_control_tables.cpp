@@ -595,6 +595,35 @@ void check_placeholder_runs() {
             (void)frontend::image_token_runs(ids, kToken, std::span<const frontend::VisionGrid>{});
         },
         "more image placeholder runs", "a placeholder run survived with no images");
+
+    // The rendered chat holds one placeholder per image part; expansion replaces the k-th by the
+    // k-th image's merged count, in prompt order, and leaves every other token in place.
+    const std::vector<TokenId> rendered{11, kToken, 22, 33, kToken, 44};
+    const std::vector<TokenId> expanded =
+        frontend::expand_image_placeholders(rendered, kToken, images);
+    const std::vector<TokenId> want{11,     kToken, 22,     33,     kToken, kToken,
+                                    kToken, kToken, kToken, kToken, 44};
+    if (expanded != want) { fail("the image placeholders did not expand to the merged runs"); }
+    if (frontend::expand_image_placeholders(std::span<const TokenId>(rendered).first(1), kToken,
+                                            std::span<const frontend::VisionGrid>{}) !=
+        std::vector<TokenId>({11})) {
+        fail("a text prompt without images did not pass through expansion unchanged");
+    }
+    // The count must be exactly one per image: fewer, more, or a stray placeholder is refused by
+    // name, and a multi-frame grid is refused before any expansion.
+    rejects_with([&] { (void)frontend::expand_image_placeholders(ids, kToken, images); },
+                 "placeholder count", "a prompt without placeholders was expanded for images");
+    std::vector<TokenId> duplicates = rendered;
+    duplicates.push_back(kToken);
+    rejects_with([&] { (void)frontend::expand_image_placeholders(duplicates, kToken, images); },
+                 "placeholder count", "a surplus placeholder was accepted");
+    rejects_with(
+        [&] {
+            const std::vector<frontend::VisionGrid> video{frontend::VisionGrid{2, 1, 1},
+                                                          frontend::VisionGrid{1, 2, 3}};
+            (void)frontend::expand_image_placeholders(rendered, kToken, video);
+        },
+        "one frame", "a multi-frame grid got a placeholder expansion");
 }
 
 // ---------------------------------------------------------------- sha-256 and digests

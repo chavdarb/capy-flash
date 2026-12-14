@@ -1,5 +1,6 @@
 #include "models/inkling2/frontend/prompt_layout.h"
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -17,9 +18,10 @@ int require(const Tokenizer& tokenizer, std::string_view content) {
 } // namespace
 
 LayoutTokens layout_tokens(const Tokenizer& tokenizer) {
-    return LayoutTokens{.message_system = require(tokenizer, "<|message_system|>"),
-                        .end_message    = require(tokenizer, "<|end_message|>"),
-                        .end_sampling   = require(tokenizer, "<|content_model_end_sampling|>")};
+    return LayoutTokens{.message_system    = require(tokenizer, "<|message_system|>"),
+                        .end_message       = require(tokenizer, "<|end_message|>"),
+                        .end_sampling      = require(tokenizer, "<|content_model_end_sampling|>"),
+                        .image_placeholder = require(tokenizer, kImagePlaceholder)};
 }
 
 PromptLayout inspect_prompt_layout(std::span<const int> ids, std::span<const ChatMessage> messages,
@@ -88,6 +90,40 @@ std::vector<std::size_t> image_expansion_lengths(std::span<const VisionGrid> ima
         lengths.push_back(static_cast<std::size_t>(merged_token_count(image)));
     }
     return lengths;
+}
+
+std::vector<TokenId> expand_image_placeholders(std::span<const TokenId> ids,
+                                               std::int32_t placeholder,
+                                               std::span<const VisionGrid> images) {
+    const std::vector<std::size_t> lengths = image_expansion_lengths(images);
+    std::size_t placeholders               = 0;
+    for (const TokenId id : ids) {
+        if (id == placeholder) { ++placeholders; }
+    }
+    if (placeholders != images.size()) {
+        throw std::invalid_argument(
+            "image placeholder count does not match the prompt: " + std::to_string(placeholders) +
+            " placeholders for " + std::to_string(images.size()) + " images");
+    }
+    std::size_t total = ids.size() - placeholders;
+    for (const std::size_t length : lengths) {
+        if (length > std::numeric_limits<std::size_t>::max() - total) {
+            throw std::overflow_error("expanded image placeholders exceed the token-count domain");
+        }
+        total += length;
+    }
+    std::vector<TokenId> expanded;
+    expanded.reserve(total);
+    std::size_t image = 0;
+    for (const TokenId id : ids) {
+        if (id != placeholder) {
+            expanded.push_back(id);
+            continue;
+        }
+        expanded.insert(expanded.end(), lengths[image], placeholder);
+        ++image;
+    }
+    return expanded;
 }
 
 std::vector<ImageTokenRun> image_token_runs(std::span<const TokenId> ids, std::int32_t placeholder,

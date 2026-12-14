@@ -98,6 +98,10 @@ public:
     // The lane's prompt completed: drop its Vision session (the merged rows in the shared
     // handoff are dead once the last splice ran). No-op without one.
     virtual void clear_vision(std::uint32_t lane) noexcept = 0;
+    // The Vision encoders' cumulative elapsed time for the lane's session, seconds; zero with no
+    // session or a lane without one. The prefill timing subtracts its growth from the chunk's wall
+    // clock, so `prefill_seconds` and `vision_seconds` do not double count the tower.
+    [[nodiscard]] virtual double vision_elapsed_seconds(std::uint32_t lane) const = 0;
     // Runs the lane's committed tokens not yet executed (the last generated one, after forced
     // control tokens all of them) from `position` and returns the token chosen from the logits of
     // the last; `generated` are the lane's committed output tokens (the penalties' counts).

@@ -315,6 +315,16 @@ void test_use_spans() {
             "a different covered image span is admitted");
     require(!detail::vision_prefix_admits(prompt, {}, 14),
             "a covered image with no resident record is admitted");
+    // Token ids alone cannot say whether a placeholder run holds image columns: a prompt that
+    // covers the run but carries no image record (prepare_tokens) never reuses an image resident,
+    // and a resident image the prompt does not describe is refused too.
+    PreparedPromptData tokens_only = prompt;
+    tokens_only.vision_items.clear();
+    tokens_only.media_payloads.clear();
+    require(!detail::vision_prefix_admits(tokens_only, resident, 14),
+            "a token-level prompt reused an image-bearing resident");
+    require(detail::vision_prefix_admits(tokens_only, {}, 14),
+            "a token-level prompt was refused against a text resident");
     // A frontier inside a run is refused here, before vision_uses's named refusal, so a probe of an
     // unusable base never throws. An identical record does not help: the session encodes whole
     // items, so a run split between cached and new columns is not expressible.

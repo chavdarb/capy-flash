@@ -157,19 +157,30 @@ VisionPromptPlan plan_prompt_vision(const PreparedPromptData& prompt, const Visi
 bool vision_prefix_admits(const PreparedPromptData& prompt,
                           std::span<const VisionItem> resident_images,
                           std::uint32_t frontier) noexcept {
-    std::size_t index = 0;
-    for (const VisionItem& item : prompt.vision_items) {
-        const std::uint64_t end = static_cast<std::uint64_t>(item.token_begin) + item.token_count;
-        if (end > frontier) {
-            // The frontier ends inside this run: its prefix columns would be fixed by the
-            // resident while the suffix must re-encode the whole image. No base can express that.
-            return item.token_begin >= frontier;
+    const auto covering = [frontier](std::span<const VisionItem> items) {
+        std::size_t count = 0;
+        for (const VisionItem& item : items) {
+            if (static_cast<std::uint64_t>(item.token_begin) + item.token_count > frontier) {
+                break;
+            }
+            ++count;
         }
-        if (index >= resident_images.size() ||
-            !same_vision_identity(item, resident_images[index])) {
+        return count;
+    };
+    const std::size_t covered = covering(prompt.vision_items);
+    if (covered != covering(resident_images)) { return false; }
+    for (std::size_t index = 0; index < covered; ++index) {
+        if (!same_vision_identity(prompt.vision_items[index], resident_images[index])) {
             return false;
         }
-        ++index;
+    }
+    for (const VisionItem& item : prompt.vision_items) {
+        const std::uint64_t end = static_cast<std::uint64_t>(item.token_begin) + item.token_count;
+        if (end <= frontier) { continue; }
+        // The frontier ends inside this run (its start is below it): its prefix columns would be
+        // fixed by the resident while the suffix must re-encode the whole image. No base can
+        // express that. A run starting at or after the frontier is not covered yet.
+        return item.token_begin >= frontier;
     }
     return true;
 }

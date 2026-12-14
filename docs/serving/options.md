@@ -70,7 +70,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--no-vision` | turn Vision off, also dropping a profile's `--vision-device` and `--max-vision-tokens` (the 27B profiles turn Vision on) | Vision off unless `--vision` |
 | `--vision-device N` | CUDA device that holds the Vision tower and encodes; one of `--devices` at `--tp 2`; see [Two GPUs](#two-gpus) | `--device` |
-| `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized and the encode workspace is planned for `N` | `16384` |
+| `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized and the encode workspace is planned for `N`. Inkling 2 Mini registers 4096: a larger value is refused at startup and an image past the value is refused, not resized ([Vision](#vision)) | `16384` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | mailbox on without P2P |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU: frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B, 0.86 GiB for Inkling 2 Mini, and 0.19 GiB more for the codebooks of Inkling's DFlash2 drafter, which go there too) for the KV pool, identical results; see [Two GPUs](#two-gpus) | off |
@@ -430,6 +430,15 @@ resizes larger images and videos to that many tokens and shrinks the workspace a
 and DFlash2 compose with Vision as on one GPU: the MTP head and its prefix-reuse bridge read the
 visual columns on rank 0, where its token embedding lives, and the DFlash2 drafter reads rank 0's
 target features.
+
+Inkling 2 Mini's tower is a separate component with its own geometry. Its merged-token ceiling is
+4096 (one merged token per 40-pixel tile, so at most a 2560x2560 image): `--max-vision-tokens`
+above 4096 is refused at startup, and an image past the configured value is refused at admission
+rather than resized. The media cache flags above (`--media-cache-mib`, `--media-live-mib`,
+`--media-preprocess-threads`) are Qwen media-preprocessing options; Inkling 2 prepares each
+request's images on the request thread and retains no preprocessing cache. An unchanged image in a
+later turn is still not re-encoded: the image's content digest is part of the reusable prefix, so
+a matching image resumes like text and a replaced image starts from the root.
 
 `--embedding-host` moves the token embedding table out of both GPUs into one copy in mapped
 pinned host memory, read in place by the gathers of both ranks (prefill, decode, MTP and DFlash2,

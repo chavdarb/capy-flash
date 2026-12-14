@@ -240,8 +240,25 @@ CheckpointSummary ProgramImpl::checkpoint(runtime::CheckpointKind kind, std::uin
     out.required_kv     = TargetKVRequirement{.main_frontier = frontier,
                                               .main_pages = (frontier + plan_.layout.page_tokens - 1U) /
                                                         plan_.layout.page_tokens};
-    out.rebuild_work    = runtime::make_prefill_work(0, frontier, 0, 0, plan_.layout.prefill_chunk);
+    out.rebuild_work    = rebuild_prefill_work(frontier);
     return out;
+}
+
+runtime::PrefillWork ProgramImpl::rebuild_prefill_work(std::uint32_t frontier) const {
+    std::uint64_t items   = 0;
+    std::uint64_t patches = 0;
+    if (plan_.layout.vision) {
+        // A prefix taken from an image sequence must encode its covered images again; a run the
+        // frontier splits was never catalogued (admission refuses one), so only whole runs count.
+        for (const VisionItem& item : resident_->images) {
+            if (static_cast<std::uint64_t>(item.token_begin) + item.token_count > frontier) {
+                break;
+            }
+            ++items;
+            patches += frontend::patch_row_count(plan_.layout.vision_config, item.grid);
+        }
+    }
+    return runtime::make_prefill_work(0, frontier, items, patches, plan_.layout.prefill_chunk);
 }
 
 ContinuationSummary ProgramImpl::resident_summary() const {
@@ -407,8 +424,7 @@ ProgramImpl::checkpoint_recovery_work(const ContinuationHandle& owner,
                                       runtime::CheckpointRef checkpoint) const {
     if (!resident_matches(owner)) { throw std::logic_error("checkpoint owner is stale"); }
     return {runtime::CheckpointRecoveryAlternativeWork{
-        .prefill =
-            runtime::make_prefill_work(0, checkpoint.frontier, 0, 0, plan_.layout.prefill_chunk)}};
+        .prefill = rebuild_prefill_work(checkpoint.frontier)}};
 }
 
 ReleaseResult ProgramImpl::release_continuation(ContinuationHandle&& continuation) noexcept {
@@ -592,7 +608,13 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
         }
         throw;
     }
-    const auto end = Clock::now();
+    const auto end             = Clock::now();
+    const double chunk_seconds = seconds_between(begin, end);
+    // The tower's encode is part of the chunk's wall clock but is reported as Vision time, not
+    // prefill: the session accumulates its own encode elapsed, so the prefill gets the remainder.
+    const double vision_total    = execution_->vision_elapsed_seconds(index);
+    const double vision_delta    = std::max(0.0, vision_total - lane->timings.vision_seconds);
+    lane->timings.vision_seconds = vision_total;
     lane->prefilled += chunk;
     lane->executed = lane->prefilled;
     // The tower consumed the host payloads of every item it encoded up to this chunk; when the
@@ -608,7 +630,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
         execution_->save_image(index);
         lane->anchor = lane->prompt_tokens;
     }
-    lane->timings.prefill_seconds += seconds_between(begin, end);
+    lane->timings.prefill_seconds += std::max(0.0, chunk_seconds - vision_delta);
 
     PrefillProgress progress;
     progress.summary                 = runtime::BeginSummary{.prompt_tokens        = lane->prompt_tokens,

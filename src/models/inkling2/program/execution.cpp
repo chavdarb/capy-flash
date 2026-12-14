@@ -602,6 +602,11 @@ public:
         if (lane < vision_.size()) { vision_[lane].reset(); }
     }
 
+    double vision_elapsed_seconds(std::uint32_t lane) const override {
+        return lane < vision_.size() && vision_[lane] != nullptr ? vision_[lane]->elapsed_seconds()
+                                                                 : 0.0;
+    }
+
     TokenId decode(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
                    const ResolvedSamplingParameters& select,
                    std::span<const TokenId> generated) override {

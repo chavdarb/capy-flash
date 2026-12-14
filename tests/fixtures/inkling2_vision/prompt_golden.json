@@ -1,0 +1,289 @@
+{
+ "images": [
+  {
+   "height": 61,
+   "path": "tests/fixtures/inkling2/images/img_odd.png",
+   "sha256": "77303544b3f6c8f15b099da6315b0f1bf2c7845b10e4c0415ce7ac4f96b3f235",
+   "width": 129
+  },
+  {
+   "height": 40,
+   "path": "tests/fixtures/inkling2/images/img_small.png",
+   "sha256": "a00f571cbf4f80aa529904baf3b42c047cd15390c9a032f90702dd648391cbff",
+   "width": 40
+  }
+ ],
+ "images_meta": [
+  {
+   "grid": [
+    1,
+    2,
+    4
+   ],
+   "merged": 8,
+   "span": [
+    109,
+    117
+   ]
+  },
+  {
+   "grid": [
+    1,
+    1,
+    1
+   ],
+   "merged": 1,
+   "span": [
+    141,
+    142
+   ]
+  }
+ ],
+ "input_ids": [
+  200002,
+  2251,
+  62,
+  76529,
+  200024,
+  58,
+  90,
+  1,
+  70469,
+  1,
+  25,
+  1,
+  72358,
+  149876,
+  150517,
+  154046,
+  149887,
+  149878,
+  152652,
+  13,
+  1,
+  11,
+  1,
+  930,
+  1,
+  25,
+  1,
+  832,
+  62,
+  30847,
+  1,
+  11,
+  1,
+  71968,
+  1,
+  25,
+  90,
+  1,
+  71961,
+  1,
+  25,
+  90,
+  1,
+  2958,
+  1,
+  25,
+  90,
+  1,
+  1008,
+  1,
+  25,
+  1,
+  1485,
+  1,
+  92,
+  92,
+  11,
+  1,
+  69812,
+  1,
+  25,
+  58,
+  1,
+  2958,
+  1,
+  60,
+  11,
+  1,
+  1008,
+  1,
+  25,
+  1,
+  3156,
+  1,
+  92,
+  11,
+  1,
+  1008,
+  1,
+  25,
+  1,
+  36404,
+  1,
+  92,
+  60,
+  200010,
+  200002,
+  200004,
+  34182,
+  279,
+  154554,
+  150628,
+  25,
+  220,
+  15,
+  13,
+  24,
+  200010,
+  200000,
+  200004,
+  1775,
+  149884,
+  149881,
+  149928,
+  156862,
+  30,
+  200010,
+  200000,
+  200005,
+  200054,
+  200054,
+  200054,
+  200054,
+  200054,
+  200054,
+  200054,
+  200054,
+  200010,
+  200001,
+  200004,
+  1256,
+  155974,
+  150183,
+  149878,
+  220,
+  132345,
+  155269,
+  149879,
+  161575,
+  13,
+  200010,
+  200006,
+  200000,
+  200004,
+  1790,
+  149928,
+  150011,
+  30,
+  200010,
+  200000,
+  200005,
+  200054,
+  200010,
+  200000,
+  200004,
+  107450,
+  149921,
+  149899,
+  149876,
+  150135,
+  13,
+  200010
+ ],
+ "messages": [
+  {
+   "content": [
+    {
+     "text": "What is in this picture?",
+     "type": "text"
+    },
+    {
+     "type": "image"
+    }
+   ],
+   "role": "user"
+  },
+  {
+   "content": "It looks like a noisy patch of colour.",
+   "role": "assistant"
+  },
+  {
+   "content": [
+    {
+     "text": "And this one?",
+     "type": "text"
+    },
+    {
+     "type": "image"
+    },
+    {
+     "text": "Compare it with the first.",
+     "type": "text"
+    }
+   ],
+   "role": "user"
+  }
+ ],
+ "placeholder_id": 200054,
+ "prompt_options": {
+  "reasoning_effort": "high"
+ },
+ "provenance": {
+  "add_generation_prompt": {
+   "reason": "the checkpoint template never reads it (no generation prompt: the model writes its own <|message_model|> header), so the text is identical either way; true mirrors the engine's CompiledChatTemplate, which sets it, and the generator asserts the equality",
+   "used": true
+  },
+  "checkpoint": "/data/models/inkling-2-mini-weights",
+  "checkpoint_files": {
+   "chat_template.jinja": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+   "processor_config.json": "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d",
+   "tokenizer.json": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+  },
+  "image_processor_class": "Inkling2ImageProcessor",
+  "image_processor_size": {
+   "height": 40,
+   "width": 40
+  },
+  "image_token": "<|unused_200054|>",
+  "methods": {
+   "load": "AutoProcessor.from_pretrained(<checkpoint>, local_files_only=True)",
+   "process": "processor(text=[rendered], images=[image_a, image_b])",
+   "render": "processor.apply_chat_template(messages, tools=tools, add_generation_prompt=True, reasoning_effort='high')",
+   "tokenize_rendered": "processor.tokenizer(rendered)"
+  },
+  "numpy_version": "2.5.4",
+  "offline": "local_files_only=True: no Hub access; the checkpoint directory is the only source",
+  "pillow_version": "13.0.0",
+  "placeholder_expansion": "Inkling2Processor.replace_image_token: image_token * int(image_grid_thw[i].prod()), one replacement per marker, images in prompt order",
+  "processor_class": "Inkling2Processor",
+  "tokenizer_add_bos_token": false,
+  "tokenizer_bos_token": null,
+  "tokenizer_class": "TokenizersBackend",
+  "torch_version": "2.15.0+cpu",
+  "transformers_version": "5.27.1"
+ },
+ "rendered_text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Return the current weather for a city.\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is in this picture?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|><|content_text|>It looks like a noisy patch of colour.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And this one?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>Compare it with the first.<|end_message|>",
+ "tools": [
+  {
+   "function": {
+    "description": "Return the current weather for a city.",
+    "name": "get_weather",
+    "parameters": {
+     "properties": {
+      "city": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "city"
+     ],
+     "type": "object"
+    }
+   },
+   "type": "function"
+  }
+ ]
+}

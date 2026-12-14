@@ -67,6 +67,13 @@ struct VisionItem {
 struct PrepareStats {
     double seconds          = 0.0;
     double tokenize_seconds = 0.0;
+    // Image preparation: the wall clock spent decoding, tiling and packing the prompt's images.
+    double media_seconds        = 0.0;
+    std::size_t media_items     = 0;
+    std::size_t media_bytes     = 0; // encoded input bytes of every image
+    std::uint64_t raw_patches   = 0; // sub-patch rows handed to the tower
+    std::uint64_t vision_tokens = 0; // merged prompt tokens the runs expand to
+    std::size_t patch_bytes     = 0; // BF16 payload bytes retained by the prompt
 };
 
 struct PreparedPromptData {

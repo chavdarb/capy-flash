@@ -32,6 +32,22 @@ ninfer_add_test(ninfer_inkling2_vision_image_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_inkling2_frontend ninfer_model_loading)
 
+# The Vision frontend request path (M8): the checkpoint template's image blocks, the reference's
+# expansion of each image marker into its merged-token run and the per-image spans
+# (tests/fixtures/inkling2_vision/prompt_golden.json, written by tools/inkling2_vision/
+# prompt_golden.py with transformers 5.27.1), count_tokens parity, the unchanged text path, and the
+# named refusals. Needs the checkpoint's tokenizer files; skips without them. CPU only.
+ninfer_add_test(ninfer_inkling2_vision_frontend_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_frontend.cpp"
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_inkling2_frontend)
+set_tests_properties(ninfer_inkling2_vision_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+if(NINFER_TEST_INKLING2_TOKENIZER_DIR)
+  set_tests_properties(ninfer_inkling2_vision_frontend_test PROPERTIES
+    ENVIRONMENT "NINFER_TEST_INKLING2_TOKENIZER_DIR=${NINFER_TEST_INKLING2_TOKENIZER_DIR}")
+endif()
+
 # Tensor-parallel placement of every logical parameter of the released and the synthetic
 # geometry (CPU only).
 ninfer_add_test(ninfer_inkling2_shard_map_test
@@ -335,6 +351,19 @@ ninfer_add_test(ninfer_inkling2_vision_session_test
   LIBRARIES ninfer_engine ninfer_model_runtime ninfer_inkling2_frontend
   ARGS ${inkling2_vision_synth_args})
 set_tests_properties(ninfer_inkling2_vision_session_test PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The image request route through the public Engine on the synthetic vision artifact: the D7
+# startup refusal, count_tokens parity, an image turn that resumes at the resident prompt anchor
+# without encoding the covered image again and generates the cold run's tokens, and a same-grid
+# replacement that does not reuse (the content digest). Without the artifact it skips (77). CUDA
+# device.
+ninfer_add_test(ninfer_inkling2_vision_request_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_request.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine
+  ARGS ${inkling2_vision_synth_args})
+set_tests_properties(ninfer_inkling2_vision_request_test PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The npz reader (tests/models/inkling2/npz_reader.h) against every committed fixture: all 114 npz

@@ -3,8 +3,10 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/startup.h"
+#include "models/inkling2/frontend/image.h"
 #include "models/inkling2/load.h"
 #include "models/inkling2/program/program.h"
+#include "models/inkling2/program/vision_prefill.h"
 
 #include <algorithm>
 #include <chrono>
@@ -19,8 +21,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// What this Program implements: up to kMaximumEngineConcurrency requests at a time, text only,
-// speculative decoding with the artifact's drafters, a device-only context cache at one request.
+// What this Program implements: up to kMaximumEngineConcurrency requests at a time, text and
+// image prompts, speculative decoding with the artifact's drafters, a device-only context cache at
+// one request.
 void validate_options(const EngineOptions& options, const ExecutionContext& execution) {
     if (options.tp != 1 && options.tp != 2) {
         throw std::invalid_argument("Inkling 2 runs on one or two GPUs: pass --tp 1 or --tp 2");
@@ -60,8 +63,14 @@ void validate_options(const EngineOptions& options, const ExecutionContext& exec
             "Inkling 2 speculative decoding is --spec mtp|dflash2 --draft-tokens 1..7 (the "
             "artifact's drafter), without --lm-head-draft");
     }
-    if (options.enable_vision) {
-        throw std::invalid_argument("Inkling 2 is text only: start without --vision");
+    // The model's per-item merged-token ceiling is 4096 (frontend/image.h): the tower's registered
+    // linears cover exactly that grid and an oversized image is refused, never resized. A larger
+    // --max-vision-tokens therefore has no execution behind it and is refused by name.
+    if (options.enable_vision && options.max_vision_tokens &&
+        *options.max_vision_tokens > frontend::kMaximumVisionItemMergedTokens) {
+        throw std::invalid_argument("Inkling 2 supports --max-vision-tokens up to " +
+                                    std::to_string(frontend::kMaximumVisionItemMergedTokens) +
+                                    ": lower the ceiling");
     }
     if (options.kv_cache != KvCacheStorage::BFloat16) {
         throw std::invalid_argument("Inkling 2 keeps its KV cache in BF16: pass --kv-dtype bf16");
@@ -126,12 +135,16 @@ ModelInstance::ModelInstance(std::unique_ptr<Model> source, const EngineOptions&
       peer_parameters(model->device_count() == 2
                           ? std::make_unique<const execution::Parameters>(*model, 1)
                           : nullptr),
-      frontend(make_frontend(
-          {.tokenizer_json         = model->resources().tokenizer_json,
-           .tokenizer_config_json  = model->resources().tokenizer_config_json,
-           .chat_template_jinja    = model->resources().chat_template_jinja,
-           .generation_config_json = model->resources().generation_config_json},
-          {.chat_template_path = options.chat_template_path, .max_context = options.max_context})),
+      frontend(
+          make_frontend({.tokenizer_json         = model->resources().tokenizer_json,
+                         .tokenizer_config_json  = model->resources().tokenizer_config_json,
+                         .chat_template_jinja    = model->resources().chat_template_jinja,
+                         .generation_config_json = model->resources().generation_config_json,
+                         .vision = model->config().vision ? &*model->config().vision : nullptr},
+                        {.chat_template_path     = options.chat_template_path,
+                         .max_context            = options.max_context,
+                         .vision_enabled         = options.enable_vision,
+                         .max_item_vision_tokens = detail::vision_item_token_ceiling(options)})),
       capacity(options.max_context) {}
 
 ModelInstance::~ModelInstance() = default;

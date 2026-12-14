@@ -24,11 +24,12 @@ struct RenderedChat {
 // <|end_message|> of the last message and the model writes its own <|message_model|> header.
 //
 // Input mapping: Developer messages render as system messages; one text part renders as a string
-// content, several text parts as a list (one <|content_text|> block each). The reasoning effort
-// is PromptOptions::reasoning_effort (its name) or a "reasoning_effort" string or number in
+// content, several parts as a list (one block each). An image part renders the template's image
+// block, whose single placeholder the front end expands to the image's merged-token run; the
+// template itself refuses media outside user and tool messages and refuses audio. The reasoning
+// effort is PromptOptions::reasoning_effort (its name) or a "reasoning_effort" string or number in
 // chat_template_kwargs_json; enable_thinking=false selects effort "none" (reasoning cannot be
-// switched off, only minimised). Media parts and continuation of a final assistant message are
-// rejected.
+// switched off, only minimised). Continuation of a final assistant message is rejected.
 class CompiledChatTemplate {
 public:
     [[nodiscard]] static CompiledChatTemplate
