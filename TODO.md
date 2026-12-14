@@ -125,18 +125,22 @@ ninfer_gpu_memory`); one model and one tower at a time; one uninterrupted block.
    1 and 0 (straddle, payload release, both-rank rows); fold the M7 review findings.
 Items 1-3 are complete (item 2's landed note); the executable remainder is 4-7.
 
-4. **M7b - image-aware prefix identity** (next; mirrors the qwen3_5
+4. **M7b - image-aware prefix identity** (done, `bb2e2d56`; mirrors the qwen3_5
    `program/prefix_identity.cpp` + `frontend/digest.*` pattern, family-separated, no shared code).
-   - [ ] `VisionItem` gains a 32-byte SHA-256 of the canonical BF16 patch payload (own
+   Acceptance ran: 88 CPU, synthetic session at both tp 2 placements, splice, real-artifact text
+   reuse token-identical at endpoint and anchor. The Engine-level image turn stays unverified until
+   M8, because the frontend still rejects images.
+   - [x] `VisionItem` gains a 32-byte SHA-256 of the canonical BF16 patch payload (own
      `src/models/inkling2/frontend/digest.*`), computed before the payload is released; grid and
      placeholder span live beside it and survive payload release.
-   - [ ] `prefix_digests` mixes each image's digest at its run start, so every frontier at or after a
+   - [x] `prefix_digests` mixes each image's digest at its run start, so every frontier at or after a
      run depends on the content (placeholder ids alone do not).
-   - [ ] Resident/checkpoint identity stores the same per-image records; `inspect_admission` accepts a
-     Vision base only when token prefix, grid, digest and span all match for every run the base
-     covers; `vision_uses` skips a covered run only then and still refuses an inside-run frontier.
-   - [ ] `reuse_eligible()` drops the `!has_media()` clause once a prompt's image records are complete.
-   - [ ] Tests: same image on turn 2 hits and equals a cold run bit-identically; same-grid different
+   - [x] Resident/checkpoint identity stores the same per-image records; `vision_prefix_admits` accepts
+     a Vision base only when token prefix, grid, digest and span all match for every run the base
+     covers and no run is split by the frontier; `vision_uses` skips a covered run only then and still
+     refuses an inside-run frontier.
+   - [x] `reuse_eligible()` drops the `!has_media()` clause once a prompt's image records are complete.
+   - [x] Tests: same image on turn 2 hits and equals a cold run bit-identically; same-grid different
      image and a one-pixel change miss and equal a cold run; payload released before the reuse turn
      still matches; text identities unchanged; inside-run frontier still refused.
    - Acceptance: new prefix-reuse/vision tests + admission and session suites, 88 CPU, one GPU run.
