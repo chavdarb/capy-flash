@@ -59,7 +59,10 @@ fully bidirectional, scale exactly 1/8, GELU exact erf, LN eps 1e-5, all linears
 FP32↔BF16 summary: inputs f32→BF16 once; every Linear is fp32-accum single-round; LN, posemb-add, RoPE,
 softmax P, LayerScale and GELU all keep fp32 math with BF16 storage; the three approximation departures
 from the oracle are the `mul-sub` normalization (one bad input level), the single-round LayerScale, and
-the SFU intrinsics (`__sincosf`, `ex2.approx`, `div.full`) in rope/softmax. TensorFold is therefore
+the SFU intrinsics (`__sincosf`, `ex2.approx`, `div.full`) in rope/softmax. The BF16 P rounding site
+was subsequently confirmed against the pinned oracle: the golden's CPU SDPA selects its flash backend,
+which rounds the unnormalized exponentials to BF16 (measured: 9.9e-4 from that form vs 2.3e-3 from
+FP32 probabilities), so TensorFold's BF16 P matches the oracle's rounding site, not only its math. TensorFold is therefore
 **closer to the pinned oracle than vLLM** (no CLIP round-trip) and **closer than FreeToken-as-engine**
 (it is native), but it is not bitwise-equal to the oracle at every site.
 

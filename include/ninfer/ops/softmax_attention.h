@@ -74,12 +74,13 @@ struct CausalAttentionExecutionEnvelope {
  * inputs are unchanged, out is completely overwritten, and the Op has no persistent state side
  * effect or transient workspace.
  *
- * The shared numerical contract above applies. The Inkling 2 target is SDPA semantics — BF16
- * inputs and output, FP32 score and Softmax accumulation, and FP32-accumulated P*V; probabilities
- * are not rounded to BF16. The committed golden path is exactly that SDPA form, and the eager
- * BF16-probability form is observably different and is not the target
- * (tools/inkling2_vision/README.md answer (g)). The D=64 kernel is not implemented yet: after
- * full validation that profile throws (see the dispatch point in
+ * The shared numerical contract above applies. The Inkling 2 target is the pinned SDPA form of
+ * the committed golden (tools/inkling2_vision/README.md answer (g) records the measurements):
+ * BF16 inputs and output, FP32 scores, exponents rounded to BF16 before the P*V multiply, FP32
+ * denominator and FP32-accumulated P*V. On the pinned CPU torch the golden's SDPA selects its
+ * flash backend; FP32 probabilities and the eager BF16-normalized-probability form are both
+ * observably different functions and are not the target. The D=64 kernel is not implemented yet:
+ * after full validation that profile throws (see the dispatch point in
  * src/ops/softmax_attention/dense/packed/packed_softmax_attention.cpp) because the packed flash
  * kernel hardcodes D=72.
  */

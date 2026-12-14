@@ -23,10 +23,18 @@ placeholder runs (CPU test byte-exact vs goldens), M5 image path (decode gate PN
 cap-as-reject, processor-config cross-check; PNG/WebP payloads bit-exact vs goldens incl. the odd
 fixture), M6 tower forward + name-complete loader binding + splice hook (encoder stage-parity and
 splice tests registered behind artifact env gates, 77-skip; a zlib npz reader qualifies all 103
-goldens on cpu), and M4 ops routes (`scaled_residual_add` complete; rope and packed attention
-register the D=64 profiles with named kernel-pending throws) plus their qualification suites; each
-step was reviewed by a separate reviewer (all Critical/Important findings fixed). Remaining: the
-two D=64 kernels, M7 program/session + synthetic artifact, M8 serving, M9 docs, and every GPU
+goldens on cpu), M7 program integration (session + admission + prefill splice wiring, both TP2
+handoffs, a generated `NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT`; delivered, verification in
+progress) and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
+D=64 profiles with named kernel-pending throws) plus their qualification suites; each step was
+reviewed by a separate reviewer (all Critical/Important findings fixed). An **independent review**
+(2026-12-14) of the plan against the issue and the code raised two release blockers now reconciled in
+plan §5: (a) image-aware prefix identity (token-only identity can splice another image's cached
+state; image-bearing prompts are not reuse-eligible until M7b) and (b) two numerics corrections —
+fused bias in the FP32 accumulator (`linear`→`add_bias` rounds twice; measured 2.9e-3, above the
+stage gate) and the pinned SDPA rounding form (the golden's CPU flash backend rounds unnormalized
+exponentials to BF16; measured 2.3e-3 from FP32 probabilities). Remaining: the two D=64 kernels, the
+two numerics fixes, M7b identity, M8 serving (incl. `count_tokens`), M9 docs, and every GPU
 qualification in the deferred window. The Issue is not filed; per `CONTRIBUTING.md` the direction
 and ownership model need maintainer confirmation before this becomes a PR.
 
@@ -72,18 +80,22 @@ and ownership model need maintainer confirmation before this becomes a PR.
       reference only*); `--max-vision-tokens` cap; CUDA Graph capture interaction.
 - [ ] **6. Serving + refusal removal.** Lift refusals in
       [config.cpp:221](src/models/inkling2/config.cpp) and [instance.cpp:63](src/models/inkling2/instance.cpp);
-      OpenAI + Anthropic image parts on this model; interaction tests: `--spec mtp/dflash2/auto`,
-      prefix reuse at `--max-concurrency 1`, LoopCD; schema tests updated with the docs in the same
-      change.
+      OpenAI + Anthropic image parts on this model; `/v1/messages/count_tokens` image expansion
+      parity; `--max-vision-tokens` > 4096 refused at startup by name (D7); interaction tests:
+      `--spec mtp/dflash2/auto`, LoopCD, thinking budgets, tools, both `--vision-device` placements;
+      schema tests updated with the docs in the same change.
 - [ ] **7. Docs + packaging.** README (drop the "text only: `--vision` is refused" sentence, model
       row), `docs/serving.md`, `docs/capy-flash/serving.md`, launcher flag, `install.sh`
       (`--components text,mtp,dflash2,vision`), the released artifact, model card; the scope table in
       `docs/maintainer/inkling2-model.md` moves Vision from "Not supported" to Supported, refusal text
       removed (no fallback branches left behind).
 - [ ] **8. Verification.** Tower parity vs upstream `Inkling2VisionModel` on real image shapes;
-      end-to-end greedy image answers vs upstream Transformers; text-only path **bit-identical**
-      (exact comparison + greedy gate `tools/tp2/gate.sh`); no-GPU tests registered in
-      `tests/cmake/TestLabels.cmake` (`cpu` label); measured vision prefill + context capacity.
+      end-to-end greedy image answers vs upstream Transformers on representative screenshots (issue
+      requirement; the real checkpoint is absent here, so report it unverified if still unavailable);
+      text-only path **bit-identical** with Vision off **and** enabled (exact comparison + greedy gate
+      `tools/tp2/gate.sh`); production-path run at the accepted maximum (2560×2560, 16,385 attention
+      rows); no-GPU tests registered in `tests/cmake/TestLabels.cmake` (`cpu` label); measured vision
+      prefill + context capacity.
 
 ## Open questions (mirror of the Issue; decide before/while building)
 
@@ -98,8 +110,9 @@ and ownership model need maintainer confirmation before this becomes a PR.
    shared layer vs duplicate it into `src/models/inkling2/` (Issue question 6). Mechanism reuse that
    does survive either way: bilinear 4-tap posemb gather (`ops::vision_pos_embed_add`, host weights,
    same as upstream Inkling's `mode="bilinear"`), 2-D RoPE (new D=64 registration + axial freqs),
-   `packed_softmax_attention` (new D=64 / 1/√64 registration, segments become `1 + h·w` with CLS),
-   affine `layer_norm` (eps is a parameter), `gelu(Exact)`, `linear`+`add_bias`, merge-by-patch-order
+   `packed_softmax_attention` (new D=64 / 1/√64 registration, segments `1 + 4·h·w` with CLS),
+   affine `layer_norm` (eps is a parameter), `gelu(Exact)`, `linear` with the bias fused in the FP32
+   accumulator (`add_bias` only where the oracle rounds before the add), merge-by-patch-order
    + zero-copy `[4·hidden, V]` view into the adapter MLP. New math: a LayerScale op
    (`x += ls ⊙ y`, none exists), CLS prepend/drop in the control, no-bias patch-Linear (1200→1024)
    and adapter (4096→4096→2304), and Linear geometry registrations for all tower shapes at the

@@ -138,19 +138,25 @@ nothing further; `last_hidden_state` (145 rows for val6x6) still contains it, th
 (36 rows). Attention-mass on the CLS key at layers 0/11/22 for the synthetic fixture: 0.13 / 0.27 /
 0.55 (recorded COCO reference: 0.73 / 0.22 / 0.61 — same order, image-dependent).
 
-**g) Attention score/softmax dtype in BF16 — the golden path is SDPA: BF16 q/k/v, FP32 score
-accumulation and softmax inside the kernel, BF16 output; probs are NOT rounded to BF16.**
+**g) Attention score/softmax dtype in BF16 — the golden path is SDPA, and its pinned CPU backend
+rounds the unnormalized exponentials to BF16 before P·V (denominator and accumulation FP32).**
 The fixture loads with `_attn_implementation='sdpa'`; the non-FA branch splits per `cu_seqlens`
 segment (`:1232–1252`) and calls `sdpa_attention_forward`
 (`integrations/sdpa_attention.py:95`) → `torch.nn.functional.scaled_dot_product_attention` (`:183`)
-with BF16 inputs and `scale=0.125` (`head_dim 64`), `is_causal=False`: no explicit probability
-materialization, FP32 accumulation/softmax internally, BF16 output. The `eager` path instead rounds
-softmax to FP32 then back to BF16 before P·V (`modeling_inkling2.py:640`), and that is an observably
-different function: on `val6x6` eager-vs-sdpa BF16 merged outputs differ by max_abs 3.1e-2 /
-rel_l2 7.8e-3 — 76% of the whole bf16-vs-fp64 budget. capy must implement the SDPA semantics
-(FP32 softmax probs into an FP32-accumulated P·V), not the eager BF16-prob form; the fp32 explicit
-softmax-vs-SDPA check (manifest `validation_reproduction.attention_check_synthetic`) agrees with SDPA
-to ≤ 2.4e-6 max abs at layers 0/11/22, same order as gatilin's recorded 6.2e-6/3.1e-6/2.6e-6.
+with BF16 inputs and `scale=0.125` (`head_dim 64`), `is_causal=False`. On the pinned CPU torch
+2.15.0 that call selects the **flash** backend: bit-equal to an explicit `FLASH_ATTENTION`
+selection, unequal to `MATH`. Measured at the golden's shape (145 rows, 16 heads, D64): the result
+is 2.3e-3 rel from FP32 probabilities and 9.9e-4 from the "BF16-rounded unnormalized exponentials,
+FP32 denominator" form — the kernel rounds the exponentials before the P·V multiply (the earlier
+claim that probabilities are not rounded described the math backend and was wrong). The `eager`
+path instead rounds *normalized* probabilities to BF16 (`modeling_inkling2.py:640`) — a third,
+observably different function: on `val6x6` eager-vs-sdpa BF16 merged outputs differ by max_abs
+3.1e-2 / rel_l2 7.8e-3, 76% of the whole bf16-vs-fp64 budget. capy must implement the pinned SDPA
+form (BF16 unnormalized exponentials, FP32 denominator and P·V accumulation), not the eager
+normalized-probability form and not FP32 probabilities; in FP32 the explicit softmax and SDPA do
+agree (manifest `validation_reproduction.attention_check_synthetic` ≤ 2.4e-6 max abs at layers
+0/11/22, same order as gatilin's 6.2e-6/3.1e-6/2.6e-6), so the form only matters at the BF16
+boundary this paragraph pins.
 
 The RoPE chain around this attention is dtype-pinned: **cos/sin are FP32** (`:1123` forces
 `inv_freq.to(dtype=torch.float)`, so the angle table is the FP32 table in *every* model dtype), the
