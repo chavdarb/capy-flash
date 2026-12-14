@@ -40,11 +40,13 @@ constexpr Profile kInklingVisionProfile{"d64", 64, 0.125F, 0.125};
 //
 // The Inkling 2 target is SDPA semantics exactly as recorded in tools/inkling2_vision/README.md
 // answer (g): BF16 q/k/v, FP32 score accumulation, FP32 Softmax, and an FP32-accumulated P*V with
-// probabilities that are never rounded to BF16. That is the committed golden path. The eager form
-// that rounds the probabilities back to BF16 before P*V is an observably different function — on
-// the val6x6 fixture eager-vs-sdpa merged outputs differ by max_abs 3.1e-2 / rel_l2 7.8e-3, which
-// is above this budget — so the same criterion also rejects an implementation that materializes
-// BF16 probabilities instead of keeping them in the FP32 accumulator.
+// probabilities that are never rounded to BF16. That is the committed contract
+// (softmax_attention.h). This budget is NOT what enforces it: at the attention-output level a
+// BF16-probability (eager) variant sits at rel_l2 ~1.6-1.7e-3, inside this 2.5e-3 budget, because
+// the single BF16 output round dominates. The eager-vs-SDPA separation (rel_l2 7.8e-3 on val6x6)
+// is measured at the MERGED-OUTPUT level and is discriminated by the M6 stage goldens, where the
+// deviation reaches 76% of that gate's budget. The suite comment here records the arithmetic
+// profile the criterion encodes, not a claim that it rejects BF16 probabilities.
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .relative_l2                     = 2.5e-3,
     .gross_absolute                  = 1e-3,

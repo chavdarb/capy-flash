@@ -65,7 +65,7 @@ std::uint16_t fused_chain_element(std::uint16_t gamma, std::uint16_t x, std::uin
 //     e.g. x = 1 + k*2^-7 with gamma = 2^-8 and update = 1);
 //   * a binade crossing on a tie (x = 2 - 2^-7 plus product 2^-8 is exactly halfway to 2.0);
 //   * deep cancellation across a binade (x = 1 plus product -(1 - 2^-7));
-//   * non-terminating products (gamma = 1/3) and the gamma = 1 identity and gamma = 0 drop.
+//   * non-terminating products (gamma = 1/3), the gamma = 1 unit scale, and the gamma = 0 drop.
 std::uint16_t pattern_gamma(std::size_t row, std::size_t token) {
     switch ((row * 3 + token * 5 + 2) % 8) {
     case 0u:
@@ -214,8 +214,9 @@ int run_shape(const char* label, std::int32_t d_extent, std::int32_t tokens, std
     return failures;
 }
 
-// gamma = 1 must be a bit-exact identity and gamma = 0 a bit-exact drop of the update, whatever the
-// update values are.
+// The chain's identity is gamma = 0: it drops the update bit-exactly, whatever the update values
+// are. gamma = 1 keeps a unit scale (the product seam is the identity on BF16) but still performs
+// the sum, so its expectation is the chain itself, not x.
 int run_identity_and_drop() {
     constexpr std::int32_t kD      = 256;
     constexpr std::int32_t kTokens = 3;
@@ -229,6 +230,15 @@ int run_identity_and_drop() {
             const std::size_t token = element / kD;
             x[element]              = pattern_x(row, token);
             update[element]         = pattern_update(row, token);
+        }
+        // gamma = 0 preserves x bit-exactly; gamma = 1 takes the full chain (550 of the 768
+        // pattern elements legitimately differ from x).
+        std::vector<std::uint16_t> expected = x;
+        if (scale.second != 0.0F) {
+            const std::uint16_t scale_bits = bf16_round(scale.second);
+            for (std::size_t element = 0; element < expected.size(); ++element) {
+                expected[element] = chain_element(scale_bits, x[element], update[element]);
+            }
         }
         GuardedDeviceBuffer device_gamma(gamma.size() * sizeof(std::uint16_t));
         GuardedDeviceBuffer device_x(x.size() * sizeof(std::uint16_t));
@@ -244,8 +254,8 @@ int run_identity_and_drop() {
         cuda_synchronize();
 
         const std::string label = std::string("scaled_residual_add gamma=") + scale.first;
-        failures += verify_exact((label + " preserves x").c_str(),
-                                 from_device<std::uint16_t>(device_x.data(), x.size()), x);
+        failures += verify_exact((label + " matches the expected result").c_str(),
+                                 from_device<std::uint16_t>(device_x.data(), x.size()), expected);
         failures +=
             verify_exact((label + " preserves update").c_str(),
                          from_device<std::uint16_t>(device_update.data(), update.size()), update);
