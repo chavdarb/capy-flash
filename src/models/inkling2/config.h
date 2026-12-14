@@ -119,18 +119,19 @@ struct TextConfig {
 // The vision tower's geometry: the artifact's `vision` component, the checkpoint's `vision_config`.
 // Four members keep this repository's names for the checkpoint's own: `depth` for
 // num_hidden_layers, `num_heads` for num_attention_heads, `patch_size` for native_patch_size,
-// `merge_size` for adapter_merge_size. Two of the checkpoint's members are checked and not stored:
-// `model_type` must name this tower (kVisionModelType) and `projector_bias` must be false, the one
-// value with an implementation, the merger's fc1 and fc2 carrying no bias.
+// `merge_size` for adapter_merge_size. Two of the checkpoint's members are checked and not kept in
+// the struct: `model_type` must name this tower (kVisionModelType) and `projector_bias` accepts an
+// absent or false member, the one value with an implementation, the merger's fc1 and fc2 carrying
+// no bias; an artifact produced by the converter always stores the false member.
 struct VisionConfig {
-    // `depth` pre-LN blocks of axial attention and MLP over the patches, then the merger. head_dim
-    // is hidden_size / num_heads and must divide exactly: 64 on the released tower, the whole width
-    // the axial 2-D RoPE rotates, with no partial rotation. The MLP's intermediate width is
-    // hidden_size * mlp_ratio (4096); the checkpoint writes mlp_ratio as the real 4.0 and only an
-    // integral value has an implementation.
+    // `depth` pre-LN blocks of axial attention and MLP over the patches, then the merger. The
+    // attention geometry is the registered one, `num_heads` 16 heads of head_dim 64: hidden_size /
+    // num_heads must divide exactly and be 64, the whole width the axial 2-D RoPE rotates, with no
+    // partial rotation. The MLP's intermediate width is hidden_size * mlp_ratio (4096); the
+    // checkpoint writes mlp_ratio as the real 4.0 and only an integral value has an implementation.
     std::uint32_t depth       = 0; // num_hidden_layers: 23
     std::uint32_t hidden_size = 0; // 1024
-    std::uint32_t num_heads   = 0; // num_attention_heads: 16, so head_dim 64
+    std::uint32_t num_heads   = 0; // num_attention_heads: the registered 16, so head_dim 64
     std::uint32_t mlp_ratio   = 0; // 4
     float layer_norm_eps      = 0; // 1e-5, every LayerNorm of the tower and the merger
 
@@ -181,11 +182,11 @@ struct Config {
 
 // The `vision` component config: the checkpoint's vision_config, every member read or checked
 // against the one value this implementation supports (an unknown member is an error): model_type
-// checked against kVisionModelType, projector_bias required to be absent or false, head_dim
-// required to divide hidden_size exactly and to be the registered 64, temporal_patch_size the
-// constant of the single-frame path, and rope_theta a positive real of the optional
-// `rope_parameters`. text_hidden_size is compared with the Text component's hidden_size by
-// parse_config, which knows both.
+// checked against kVisionModelType, projector_bias absent or false (the converter always stores the
+// false member), the registered attention geometry of 16 heads of the 64-wide head the axial 2-D
+// RoPE rotates, temporal_patch_size the constant of the single-frame path, and rope_theta a
+// positive real of the optional `rope_parameters`. text_hidden_size is compared with the Text
+// component's hidden_size by parse_config, which knows both.
 [[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& value);
 
 // The text component of an Inkling 2 artifact and, with options.speculative = Mtp, its `mtp`

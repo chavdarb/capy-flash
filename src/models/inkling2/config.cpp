@@ -14,9 +14,11 @@ using artifact::Json;
 // the whole context, the others over the sliding window.
 constexpr std::uint32_t kGlobalLayerPeriod = 6;
 
-// The Vision tower's head width: the whole width its axial 2-D RoPE rotates, and the only one with
-// a registered attention and RoPE geometry (16 heads of 64 on the released tower).
-constexpr std::uint32_t kVisionHeadDim = 64;
+// The Vision tower's attention geometry: 16 heads of a 64-wide head, the released tower's and the
+// only one the registered attention and RoPE kernels implement. The width is the whole width its
+// axial 2-D RoPE rotates.
+constexpr std::uint32_t kVisionHeadCount = 16;
+constexpr std::uint32_t kVisionHeadDim   = 64;
 
 // The temporal patch size of the single-frame path: the tower's patch embedding is stacked for one
 // frame (3 channels of patch_size by patch_size: 1200 on the released tower), so another temporal
@@ -248,6 +250,14 @@ VisionConfig parse_vision_config(const Json& value) {
                             ": the axial 2-D RoPE rotates the whole head width and no other is "
                             "registered");
     }
+    if (out.num_heads != kVisionHeadCount) {
+        throw ArtifactError("vision tower must have " + std::to_string(kVisionHeadCount) +
+                            " attention heads: the registered attention and RoPE geometries are " +
+                            std::to_string(kVisionHeadCount) + " heads of " +
+                            std::to_string(kVisionHeadDim));
+    }
+    // Two mechanisms, in this order: the dimension() read of this member above already refuses a
+    // real 2.0, and fixed() then pins the integer to the single-frame constant.
     fixed(value, "temporal_patch_size", kVisionTemporalPatchSize);
     // The bias-free projector is the only one with an implementation: the merger's fc1 and fc2
     // carry no bias tensors. The converter refuses a checkpoint with biases, and its stored member
@@ -306,9 +316,9 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         // has no Vision, and startup refuses it there, as a Qwen artifact without Vision does.
         if (options.vision) {
             if (!directory.components.contains("vision")) {
-                throw ArtifactError("--vision needs the vision component: reconvert the checkpoint "
-                                    "with tools/convert/inkling2.py --components "
-                                    "text,mtp,dflash2,vision");
+                throw ArtifactError("--vision needs the vision component: reconvert the "
+                                    "checkpoint with tools/convert/inkling2.py and include the "
+                                    "vision component");
             }
             out.vision = parse_vision_config(directory.component("vision").config);
             if (out.vision->text_hidden_size != out.text.hidden_size) {

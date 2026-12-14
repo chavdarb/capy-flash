@@ -1,18 +1,20 @@
 // Inkling 2 Vision config (models/inkling2/config.h), host only.
 //
 // 1. The released checkpoint's vision_config as the converter stores it in the artifact's `vision`
-//    component (every member verbatim, the real mlp_ratio 4.0 written as the integer the engine
+//    component (the contract members only, the real mlp_ratio 4.0 written as the integer the engine
 //    reads): every VisionConfig member, the geometry it derives, and the RoPE base of a tower whose
-//    checkpoint carries no rope_parameters. The synthetic reference checkpoint's smaller tower of
-//    the same head width parses as well.
+//    checkpoint carries no rope_parameters. The synthetic reference checkpoint's tower
+//    (tools/ref_ink/synthetic.py), a shallower tower of the same registered head geometry, parses
+//    as well.
 // 2. Rejections: unknown and missing members, a foreign model_type, an mlp_ratio that is not a
-//    positive integer, a head width other than the registered 64, a projector with biases, a
-//    temporal patch size other than the single-frame constant, and a LayerNorm epsilon that is not
-//    a positive real.
+//    positive integer, an attention geometry other than the registered 16 heads of width 64, a
+//    projector with biases, a temporal patch size other than the single-frame constant, and a
+//    LayerNorm epsilon that is not a positive finite real.
 // 3. rope_parameters: an explicit theta, the axial rope type, and the tower's default of a member
 //    that carries neither; refusals of a theta or a type this implementation does not run.
 // 4. parse_config: the component is read only with --vision, its text_hidden_size is checked
-//    against the Text component's hidden_size, and a text-only artifact refuses --vision by name.
+//    against the Text component's hidden_size, a text-only artifact refuses --vision by name, and
+//    an unknown loading purpose is refused before either of them.
 
 #include "artifact/fixture.h"
 #include "models/inkling2/config.h"
@@ -20,6 +22,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,6 +35,10 @@ using artifact::Json;
 using ninfer::test::artifact_fixture::rejects;
 using ninfer::test::artifact_fixture::require;
 
+// A member that is no finite real number. The JSON text `1e400` never reaches the parser (the
+// parser rejects the number overflow), so the same overflowed double goes into the config itself.
+Json nonfinite() { return std::numeric_limits<double>::infinity(); }
+
 // The Text component as the converter stores it: the released checkpoint's text_config (fixture
 // config_real.json, the one ninfer_inkling2_config_test reads) plus the Text architecture. Its
 // hidden size 2304 is the one the tower's text_hidden_size must equal.
@@ -43,9 +50,9 @@ Json text_component() {
     return text;
 }
 
-// The released checkpoint's vision_config (the 13 members of its config.json) as the converter
-// stores it in the `vision` component: verbatim, with mlp_ratio as the integer it writes, and no
-// rope_parameters.
+// The released checkpoint's vision_config (the 13 members of its config.json) exactly as the
+// converter stores it in the `vision` component: those 13 and nothing else, with mlp_ratio as the
+// integer it writes, and no rope_parameters because the checkpoint carries none.
 Json vision_component() {
     return {{"model_type", "inkling2_vision"},
             {"text_hidden_size", 2304},
@@ -97,20 +104,20 @@ void released() {
     require(3 * std::uint64_t(v.patch_size) * v.patch_size == 1200, "the patch vector width");
     require(std::uint64_t(v.posemb_grid_size) * v.posemb_grid_size == 1024, "the position rows");
     require(std::uint64_t(v.merge_size) * v.merge_size * v.hidden_size == v.projection_hidden,
-            "the merger's input width");
+            "the merger's input width, equal to the projector width on the released tower");
 
-    // The tower of the synthetic reference checkpoint (tools/ref_ink/synthetic.py): a smaller tower
-    // of head_dim 64 parses, so the check is the head width and not the released numbers.
+    // The tower of the synthetic reference checkpoint (tools/ref_ink/synthetic.py): its defaults
+    // are the registered geometry of 16 heads of hidden_size 1024, and a shallower tower than the
+    // released one with a smaller position grid and projector width.
     auto tiny                     = vision_component();
     tiny["num_hidden_layers"]     = 2;
-    tiny["hidden_size"]           = 256;
-    tiny["num_attention_heads"]   = 4;
     tiny["posemb_grid_size"]      = 8;
-    tiny["projection_hidden_dim"] = 1024;
+    tiny["projection_hidden_dim"] = 512;
     const auto t                  = inkling2::parse_vision_config(tiny);
-    require(t.depth == 2 && t.hidden_size == 256 && t.num_heads == 4 && t.posemb_grid_size == 8,
+    require(t.depth == 2 && t.hidden_size == 1024 && t.num_heads == 16 && t.posemb_grid_size == 8,
             "the synthetic tower");
-    require(t.hidden_size / t.num_heads == 64, "head_dim 64 at another hidden size");
+    require(t.hidden_size / t.num_heads == 64 && t.projection_hidden == 512,
+            "the registered head geometry at the synthetic widths");
 
     // The reference config's own default for the projector: an artifact may leave the member out,
     // which is the same bias-free projector.
@@ -150,7 +157,8 @@ void rejections() {
     broken([](Json& v) { v["num_attention_heads"] = 0; }, "zero heads accepted");
     broken([](Json& v) { v["num_hidden_layers"] = 0; }, "zero depth accepted");
 
-    // The registered attention geometry: an exact division, and the 64-wide head RoPE turns whole.
+    // The registered attention geometry: an exact division, the 64-wide head the axial RoPE turns
+    // whole, and the 16 heads the registered attention and RoPE kernels are built for.
     named([](Json& v) { v["hidden_size"] = 1025; }, "indivisible hidden size", "multiple");
     named(
         [](Json& v) {
@@ -164,9 +172,16 @@ void rejections() {
             v["num_attention_heads"] = 32;
         },
         "head_dim 60", "head_dim must be 64");
+    named(
+        [](Json& v) {
+            v["hidden_size"]         = 512;
+            v["num_attention_heads"] = 8;
+        },
+        "head count 8", "16 attention heads");
 
     // The bias-free projector, and the constant of the single-frame path.
     named([](Json& v) { v["projector_bias"] = true; }, "projector with biases", "projector_bias");
+    named([](Json& v) { v["projector_bias"] = 0; }, "integer projector_bias", "projector_bias");
     named([](Json& v) { v["projector_bias"] = "yes"; }, "non-boolean projector_bias",
           "projector_bias");
     named([](Json& v) { v["temporal_patch_size"] = 1; }, "single-patch temporal size",
@@ -177,6 +192,8 @@ void rejections() {
 
     // The LayerNorm epsilon is a positive real FP32 value.
     named([](Json& v) { v["layer_norm_eps"] = 0; }, "zero LayerNorm epsilon", "layer_norm_eps");
+    named([](Json& v) { v["layer_norm_eps"] = nonfinite(); }, "non-finite LayerNorm epsilon",
+          "layer_norm_eps");
     broken([](Json& v) { v["layer_norm_eps"] = -1e-5; }, "negative LayerNorm epsilon accepted");
     broken([](Json& v) { v["layer_norm_eps"] = "1e-5"; }, "string LayerNorm epsilon accepted");
     broken([](Json& v) { v["layer_norm_eps"] = Json::object(); }, "object epsilon accepted");
@@ -202,6 +219,7 @@ void rope_parameters() {
     };
     broken({{"rope_theta", 0.0}}, "zero RoPE base accepted");
     broken({{"rope_theta", -10000.0}}, "negative RoPE base accepted");
+    broken({{"rope_theta", nonfinite()}}, "non-finite RoPE base accepted");
     broken({{"rope_theta", "10000"}}, "string RoPE base accepted");
     broken({{"rope_type", "mrope"}}, "a non-axial rope type accepted");
     broken({{"rope_theta", 10000.0}, {"alpha_factor", 2.0}},
@@ -217,7 +235,12 @@ void components() {
     const auto plain = inkling2::parse_config(text_only, {});
     require(!plain.vision && plain.text.hidden_size == 2304, "a text-only artifact has no tower");
     refuses_with([&] { (void)inkling2::parse_config(text_only, {.vision = true}); },
-                 "--vision without the vision component", "vision component");
+                 "--vision without the vision component", "include the vision component");
+    // The loading purpose is refused before any component is looked for, so the two refusals of a
+    // text-only artifact asked for --vision do not compete: the purpose names itself.
+    const LoadOptions unknown{.purpose = static_cast<EnginePurpose>(2), .vision = true};
+    refuses_with([&] { (void)inkling2::parse_config(text_only, unknown); },
+                 "an unknown loading purpose with --vision", "unknown loading purpose");
 
     artifact::Directory tower         = text_only;
     tower.components["vision"].config = vision_component();
