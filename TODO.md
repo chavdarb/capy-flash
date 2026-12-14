@@ -160,19 +160,40 @@ Items 1-3 are complete (item 2's landed note); the executable remainder is 4-7.
    - Acceptance ran: the pinned-reference frontend golden, the Engine image route at tp1 and both
      tp2 placements, 89 CPU, 60-prompt CLI image run. `--vision` on/off text identity is M10.
 
-6. **M10 - release gates** (needs the GPU window; harness prep can start now).
-   - [ ] text bit-identical with the vision component present, `--vision` off and on: reference
-     recorded with `--record` from a merge-base worktree build; `gate.sh` with
-     `GATE_ARTIFACT=/data/models/artifacts/inkling2-mini-real.ninfer`,
-     `GATE_SERVE_FLAGS='--tp 2 --devices 0,1 --max-concurrency 1'`, explicit text prompts, plus a
-     direct token/logit exact comparison (the text compare alone is not the proof).
-   - [ ] real-checkpoint greedy parity vs pinned Transformers on representative screenshots (short
-     answers; CPU oracle on `/data/models/inkling-2-mini-weights`).
-   - [ ] drafter/agent matrix: `mtp`, `dflash2`, `auto`, LoopCD, thinking budgets, tools, resumed
-     sessions; both TP2 placements and tp1 where it fits.
-   - [ ] measurements: prefill ms per size class (320x240 ... 2560x2560), per-card VRAM at 1/16
-     lanes, context-capacity delta, decode tok/s ABBA.
-   - [ ] AGENTS classification and report; unverified gates reported explicitly.
+6. **M10 - release gates** (done on the 2x RTX 5070 Ti, tp 2, CUDA 13.1, real artifact).
+   - [x] text bit-identical with the vision component present, `--vision` off and on: the reference
+     was recorded with the merge-base worktree build (d3ca9748; 60 prompts, T=0, 128 tokens,
+     thinking off, `--tp 2 --devices 0,1 --max-context 8192 --kv-capacity 8192
+     --max-concurrency 1`). Branch: `--vision` off 60/60 texts identical, `--vision` on 60/60
+     (92 t/s both). Direct proof beyond text: the tfdump driver on 26 text ids writes
+     bit-identical `tokens/logits/rows/hidden` dumps from the merge-base and the branch build
+     (`logits.npy` sha256 395013f2...; `diff -r` identical) and 24 identical greedy ids.
+   - [x] real-checkpoint greedy parity on 2 images with short answers, 12/12 ids each:
+     `img_small.png` ("Describe the image in one short sentence.", prompt 28; the text
+     `<|message_model|><|content_thinking|>The user wants a one-sentence description of the`) and
+     a 320x240 screenshot ("What is in this image?", prompt 72). Reference composition: the
+     installed multimodal wrapper expects a converted HF layout that is not present locally, so
+     `Inkling2LoopForCausalLM` (BF16; loads the local text weights exactly, verified equal) and
+     `Inkling2VisionModel` (tower mirror, BF16 pooler output) are spliced into the normed
+     embedding at the M0-pinned boundary. Not the wrapper's own forward; disclosed as such.
+   - [x] drafter/agent matrix: `--spec off|mtp|dflash2|auto` produce identical 24 greedy ids on an
+     image prompt, including `auto` and `mtp` at `--vision-device 1`; LoopCD hidden on an image
+     through serve answers and is deterministic; thinking budget 4 closes thinking with exactly 3
+     control tokens; tools+image (85-token prompt) is deterministic; a two-turn image conversation
+     reports cached 45 of 56 prompt tokens on turn 2. tp1 with the real artifact is impossible on
+     a 16 GB card (20.97 GB); tp1 image routes ran on the synthetic artifact (engine test).
+   - [x] measurements (tp2, vision + text prefill): 320x240 69 tokens 14.8+82.1 ms; 640x480 213
+     30.5+114 ms; 1280x720 597 89.2+212 ms; 2560x2560 4117 (the 16,385-row segment) 1.2+1.3 s.
+     Text decode ABBA 64 tokens: 97.6 / 97.7 / 97.7 / 97.6 tok/s (off/on/on/off). VRAM vision on,
+     KV 65536: 1 lane 12252/11182 MiB, 16 lanes 13598/12528 MiB per card. Context capacity auto:
+     `--max-context 65536` keeps 65536 tokens with +1.0 GiB planned and 4.68->3.70 GiB free;
+     `--max-context 262144` fits text-only (1.68 GiB free) and is refused with vision (6.24 GB
+     needed, 5.91 available). D7 on the real artifact: `--max-vision-tokens 8192` refused by name
+     at startup, no load.
+   - [x] AGENTS classification: text path bit-identical (texts and logits); images a new capability
+     qualified by M0-M6 (same precision, different bits; every stage at or below the oracle's own
+     BF16 error) and the two-prompt parity above. Unverified: broad screenshot corpus/long answers
+     (offline), image decode speed separately, 16-lane VRAM under concurrent load.
 
 7. **M9 - docs/packaging** after M10: README row and the "text only" sentence, serving docs,
    launcher, `install.sh` components, `docs/maintainer/inkling2-model.md` scope table,
