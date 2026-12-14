@@ -2,6 +2,7 @@
 
 #include "models/inkling2/program/drafter_choice.h"
 #include "models/inkling2/program/execution.h"
+#include "models/inkling2/program/vision_prefill.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/program/program.h"
 
@@ -43,6 +44,19 @@ struct SequenceLayout {
     // More than one lane: the Main KV page groups the lanes share (the plan's), each request
     // holding the pages of its positions from admission to release; 0 at one lane.
     std::uint32_t pool_pages = 0;
+    // Vision (--vision with the artifact's `vision` component): the per-item merged-token ceiling
+    // (--max-vision-tokens clamped to frontend::kMaximumVisionItemMergedTokens, the
+    // under-permission-only rule of frontend/image.h), the rank that holds the tower, and the
+    // dedicated per-rank Vision workspace: the encoding rank runs the tower in its encode peak
+    // (VisionEncoder::workspace_bytes at the ceiling) and hands the merged rows to the aligned
+    // region behind it; the other rank's region is the handoff alone (program/vision_prefill.h,
+    // the qwen startup plan of the same family). All included in fixed_bytes.
+    bool vision                          = false;
+    std::int32_t vision_rank             = 0;
+    std::uint32_t vision_max_merged      = 0;
+    std::int32_t vision_output_hidden    = 0; // the merger's text width: one merged row
+    std::size_t vision_encode_peak_bytes = 0;
+    VisionConfig vision_config; // valid when `vision`
 };
 
 struct SequencePlannerImpl {
@@ -69,6 +83,10 @@ struct RequestBasePlanImpl {
     PreparedContextCache context_cache;
     ResolvedSamplingParameters sampling;
     std::vector<PrefixDigest> digests; // empty when the request may not reuse a prefix
+    // The prompt's images as the control machinery sees them (null for a text prompt); built at
+    // plan time, so an over-cap or malformed Vision prompt is refused before admission
+    // (program/vision_prefill.h).
+    std::shared_ptr<const VisionPromptPlan> vision_plan;
 };
 
 // Where an admission starts from: the root, or the resident sequence's endpoint or prompt anchor.
@@ -83,6 +101,10 @@ struct AdmissionCandidateImpl {
     std::uint64_t resident_generation = 0; // the source (or evicted) resident sequence
     // Root admission that evicts the catalogued resident sequence: its planning owner.
     std::optional<runtime::PlanningOwnerId> evicted_owner;
+    // The images the prefill of this suffix still has to encode (null for a text request or when
+    // the reused prefix covers every image); the control tables are built when the resource
+    // transaction publishes (program/vision_prefill.h).
+    std::optional<VisionPrefillPlan> vision;
 };
 
 struct CapturePressureCandidateImpl {};
@@ -194,6 +216,11 @@ private:
         DrafterChoice drafters;         // with paired drafters (--spec auto): which proposes
         bool after_steps       = false; // the last decode step was an ordinary one
         std::uint32_t kv_pages = 0;     // pool pages the lane holds (more than one lane)
+        // A Vision request: the prepared prompt's data. The payload of its images is encoded and
+        // released through the execution's session, which holds a reference into this value: the
+        // lane outlives the session (release_lane drops the session with execution_->release
+        // before the lane resets). Null for a text request.
+        std::optional<PreparedPromptData> media_prompt;
         Clock::time_point started;
         Clock::time_point first_token;
     };
@@ -246,13 +273,17 @@ private:
     [[nodiscard]] SequenceHandle handle_of(std::uint32_t lane) const noexcept;
     void bump_revision() noexcept;
     void release_lane(Lane& lane) noexcept;
-    [[nodiscard]] runtime::IdentityMaterializationAssessment
-    assessment(const runtime::RequestPlanSummary& summary) const;
     [[nodiscard]] bool resident_matches(const ContinuationHandle& handle) const noexcept;
     [[nodiscard]] CheckpointSummary checkpoint(runtime::CheckpointKind kind, std::uint32_t ordinal,
                                                std::uint32_t frontier) const;
     [[nodiscard]] ContinuationSummary resident_summary() const;
-    [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary) const;
+    // The scheduler quanta of a suffix: one per prefill chunk (the Vision session's chunk cap
+    // splits chunks at placeholder runs; `uses` empty for text) plus the decode rounds.
+    [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary,
+                                             std::span<const VisionUseSpan> uses) const;
+    [[nodiscard]] runtime::IdentityMaterializationAssessment
+    assessment(const runtime::RequestPlanSummary& summary, std::uint64_t vision_items,
+               std::uint64_t vision_patches) const;
 
     SequencePlanImpl plan_;
     std::unique_ptr<ProgramExecution> execution_;

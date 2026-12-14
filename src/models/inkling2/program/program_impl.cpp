@@ -64,13 +64,30 @@ std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens) {
     return out;
 }
 
-std::uint64_t ProgramImpl::service_work(const runtime::RequestPlanSummary& summary) const {
+std::uint64_t ProgramImpl::service_work(const runtime::RequestPlanSummary& summary,
+                                        std::span<const VisionUseSpan> uses) const {
     // One scheduler quantum per prefill chunk of the suffix and per decode round after the
-    // prefill's token.
-    const std::uint64_t suffix = summary.prompt_tokens - summary.reusable_prompt_tokens;
-    const std::uint64_t chunks = 1ULL + (suffix - 1ULL) / plan_.layout.prefill_chunk;
+    // prefill's token. A Vision suffix splits its chunks at the placeholder runs
+    // (program/vision_prefill.h); a text suffix keeps the ordinary rule.
+    const std::uint64_t chunks = project_prefill_chunks(
+        summary.reusable_prompt_tokens, summary.prompt_tokens, plan_.layout.prefill_chunk, uses);
     return chunks +
            (summary.effective_output_tokens == 0 ? 0ULL : summary.effective_output_tokens - 1ULL);
+}
+
+runtime::IdentityMaterializationAssessment
+ProgramImpl::assessment(const runtime::RequestPlanSummary& summary, std::uint64_t vision_items,
+                        std::uint64_t vision_patches) const {
+    runtime::IdentityMaterializationAssessment identity;
+    identity.physical_status                     = runtime::MaterializationPhysicalStatus::Feasible;
+    identity.source_mode                         = runtime::PrivateSourceMode::ConsumeToActive;
+    identity.machine_work.remaining_prefill_work = runtime::make_prefill_work(
+        summary.reusable_prompt_tokens, summary.prompt_tokens - summary.reusable_prompt_tokens,
+        vision_items, vision_patches, plan_.layout.prefill_chunk);
+    identity.machine_work.reused_prompt_tokens = summary.reusable_prompt_tokens;
+    identity.pressure_may_change_machine_work  = false;
+    identity.expandable                        = false;
+    return identity;
 }
 
 RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
@@ -93,7 +110,24 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
     out.prefix_reuse_path       = PrefixReusePath::Root;
     out.publish_continuation    = plan_.layout.context_cache && options.allow_prefix_reuse &&
                                PreparedPromptAccess::view(prompt).identity.reusable;
-    out.service_work_quanta = service_work(out);
+    // A Vision prompt: the control plan and the cross-checks of its runs and payloads are built
+    // here, before admission prices or the Engine schedules anything, and a request the model
+    // cannot serve (no --vision Engine) is refused by name.
+    if (PreparedPromptAccess::view(prompt).has_media()) {
+        if (!plan_.layout.vision) {
+            throw std::invalid_argument(
+                "the prompt carries images but the Engine was started without --vision");
+        }
+        base->vision_plan = std::make_shared<const VisionPromptPlan>(
+            plan_prompt_vision(PreparedPromptAccess::view(prompt), plan_.layout.vision_config));
+    }
+    std::span<const VisionUseSpan> uses;
+    std::optional<VisionPrefillPlan> root_vision;
+    if (base->vision_plan) {
+        root_vision = vision_uses(PreparedPromptAccess::view(prompt), base->vision_plan, 0);
+        if (root_vision) { uses = root_vision->uses; }
+    }
+    out.service_work_quanta = service_work(out, uses);
     base->sampling          = options.sampling;
     if (plan_.layout.context_cache && options.allow_prefix_reuse &&
         PreparedPromptAccess::view(prompt).identity.reusable) {
@@ -122,20 +156,6 @@ std::vector<float> ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint3
     std::vector<float> out = execution_->score(tokens, first_target);
     if (plan_.layout.pool_pages != 0) { execution_->release(0); }
     return out;
-}
-
-runtime::IdentityMaterializationAssessment
-ProgramImpl::assessment(const runtime::RequestPlanSummary& summary) const {
-    runtime::IdentityMaterializationAssessment identity;
-    identity.physical_status                     = runtime::MaterializationPhysicalStatus::Feasible;
-    identity.source_mode                         = runtime::PrivateSourceMode::ConsumeToActive;
-    identity.machine_work.remaining_prefill_work = runtime::make_prefill_work(
-        summary.reusable_prompt_tokens, summary.prompt_tokens - summary.reusable_prompt_tokens, 0,
-        0, plan_.layout.prefill_chunk);
-    identity.machine_work.reused_prompt_tokens = summary.reusable_prompt_tokens;
-    identity.pressure_may_change_machine_work  = false;
-    identity.expandable                        = false;
-    return identity;
 }
 
 bool ProgramImpl::resident_matches(const ContinuationHandle& handle) const noexcept {
@@ -187,7 +207,18 @@ ProgramImpl::inspect_admission(const PreparedPrompt& prompt, const RequestBasePl
     candidate->sampling    = base.impl_->sampling;
     const bool lane_free   = !lanes_[destination.value].occupied;
     if (source == nullptr && !from_shared && !checkpoint) {
-        candidate->identity = assessment(candidate->summary);
+        // The suffix's Vision work at the root: every image the prompt carries still has to be
+        // encoded (reuse_base 0); the chunk-cap walk and the payload counts price it.
+        std::span<const VisionUseSpan> uses;
+        std::pair<std::uint64_t, std::uint64_t> work{};
+        if (base.impl_->vision_plan) {
+            candidate->vision =
+                vision_uses(PreparedPromptAccess::view(prompt), base.impl_->vision_plan, 0);
+            if (candidate->vision) { uses = candidate->vision->uses; }
+            work = vision_prefill_work(PreparedPromptAccess::view(prompt),
+                                       plan_.layout.vision_config, uses);
+        }
+        candidate->identity = assessment(candidate->summary, work.first, work.second);
         // The root needs the one sequence state: free only while no continuation holds it. With a
         // page pool it also needs the pages of its positions free (it waits until they are).
         if (!lane_free || resident_ ||
@@ -224,10 +255,21 @@ ProgramImpl::inspect_admission(const PreparedPrompt& prompt, const RequestBasePl
     candidate->summary.prefix_reuse_path      = kind == AdmissionSource::Endpoint
                                                     ? PrefixReusePath::PrivateEndpoint
                                                     : PrefixReusePath::PrivateLongAnchor;
-    candidate->summary.service_work_quanta    = service_work(candidate->summary);
-    candidate->identity                       = assessment(candidate->summary);
-    candidate->source                         = kind;
-    candidate->resident_generation            = resident_->generation;
+    // The resume's Vision work: the images whose runs end past the reused prefix. An image fully
+    // inside the prefix was encoded by the resident sequence's own request and is skipped.
+    std::span<const VisionUseSpan> uses;
+    std::pair<std::uint64_t, std::uint64_t> work{};
+    if (base.impl_->vision_plan) {
+        candidate->vision =
+            vision_uses(PreparedPromptAccess::view(prompt), base.impl_->vision_plan, frontier);
+        if (candidate->vision) { uses = candidate->vision->uses; }
+        work = vision_prefill_work(PreparedPromptAccess::view(prompt), plan_.layout.vision_config,
+                                   uses);
+    }
+    candidate->summary.service_work_quanta = service_work(candidate->summary, uses);
+    candidate->identity            = assessment(candidate->summary, work.first, work.second);
+    candidate->source              = kind;
+    candidate->resident_generation = resident_->generation;
     return AdmissionCandidate(std::move(candidate));
 }
 
@@ -409,7 +451,24 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
                              .accepted_per_position = std::vector<std::uint64_t>(K, 0)};
     }
     lane.drafters.start(lane.prompt_tokens);
-    lane.started     = Clock::now();
+    lane.started = Clock::now();
+    // A Vision request: the lane takes over the prepared prompt's data (the execution's session
+    // releases the encoded items' host payloads through a reference into it, and the lane
+    // outlives the session), the suffix's control tables are built from the first used item, and
+    // the execution attaches the prefill session (program/vision_prefill.h, the qwen
+    // materialization of the same family).
+    if (plan.vision) {
+        lane.media_prompt.emplace(PreparedPromptAccess::take(std::move(open.prompt)));
+        PreparedPromptData& prompt = *lane.media_prompt;
+        const std::uint32_t first  = plan.vision->uses.front().prepared_item_index;
+        VisionPrefillPlan attached = *plan.vision;
+        attached.control           = std::make_shared<const VisionControl>(build_vision_control(
+            plan.vision->prompt_plan->geometry, plan.vision->prompt_plan->plan, first));
+        for (VisionUseSpan& use : attached.uses) {
+            use.control_index = use.prepared_item_index - first;
+        }
+        execution_->set_vision(index, prompt, std::move(attached));
+    }
     open.published   = true;
     result.status    = runtime::ContextTransactionStatus::Published;
     result.published = StartResult{.sequence = handle_of(index)};
@@ -438,10 +497,13 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
         throw std::logic_error("prefill sequence is not prefilling");
     }
     const std::uint32_t index = Access::lane(sequence).value;
-    const std::uint32_t chunk =
+    const std::uint32_t nominal =
         std::min(plan_.layout.prefill_chunk, lane->prompt_tokens - lane->prefilled);
-    const bool last  = lane->prefilled + chunk == lane->prompt_tokens;
-    const auto begin = Clock::now();
+    // The Vision session caps the chunk at the start of the next placeholder run: a chunk never
+    // splits an image (program/vision_prefill.h). A lane without one takes the nominal chunk.
+    const std::uint32_t chunk = execution_->prefill_chunk_limit(index, lane->prefilled, nominal);
+    const bool last           = lane->prefilled + chunk == lane->prompt_tokens;
+    const auto begin          = Clock::now();
     std::optional<TokenId> selected;
     try {
         selected = execution_->prefill(
@@ -456,6 +518,14 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
     const auto end = Clock::now();
     lane->prefilled += chunk;
     lane->executed = lane->prefilled;
+    // The tower consumed the host payloads of every item it encoded up to this chunk; when the
+    // prompt ends, the session retires and the payloads of the images that never needed an encode
+    // (a reused prefix covered them) are dropped with it (the qwen prefill's releases).
+    execution_->release_vision_payloads(index);
+    if (last) {
+        execution_->clear_vision(index);
+        if (lane->media_prompt) { lane->media_prompt->release_all_media_payloads(); }
+    }
     if (last && lane->summary.publish_continuation) {
         // The prompt anchor: the state after the prompt, before any generated token.
         execution_->save_image(index);

@@ -1,6 +1,7 @@
 #include "models/inkling2/load.h"
 
 #include "artifact/reader.h"
+#include "models/inkling2/frontend/image.h"
 #include "models/inkling2/load/bindings.h"
 #include "models/inkling2/load/expert_banks.h"
 #include "models/inkling2/load/sharding.h"
@@ -57,7 +58,13 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader, options.tp);
-    out->resources = loading::bind_resources(binder);
+    out->resources = loading::bind_resources(binder, out->config);
+    // The stored image processor config is checked against the tower's VisionConfig at load: the
+    // pad, normalization, patch and merge geometry and the image token the request-side image
+    // path applies (frontend/image.h) are the ones validated here.
+    if (out->config.vision) {
+        frontend::check_processor_config(out->resources.processor_config_json, *out->config.vision);
+    }
     loading::Bindings bindings(binder);
     out->weights.text = loading::bind_text(bindings, out->config.text);
     if (out->config.draft) {

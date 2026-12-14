@@ -128,20 +128,30 @@ struct DecodedImage {
     }
 };
 
-// detect_image_format() followed by the house decode (first frame, EXIF applied, house Policy).
-// media decode budget refusals keep the BudgetExceeded kind and their decoder wording, corrupt
-// frames become InvalidMedia, both as ImageError.
-//
-// Ordering against the cap (an M7 wiring duty, not a change here): `decode_image()` runs before any
-// ceiling is checked and uses the default house Policy - 256 MiB of bytes and 64 M decoded pixels -
-// so it materializes RGB8 first: up to 64 M px = 201 MB can exist before `image_grid_within_cap()`
-// refuses the image, while an image the cap accepts is at most 6.5536 Mpx / 19.7 MB (4096 tiles of
-// 40 px, one frame). M7 must wire this decode `Policy` from the request options, as the Qwen front
-// end does (`qwen3_5/frontend/processor.cpp:897-905`), including its `inspect_image()` before
-// materializing (`:433-441`), and should bound `max_decoded_pixels` by the cap - about
-// `(tiles(max_merged_tokens) + 1)^2 * tile^2`, i.e. 6.76 Mpx at the 4096 ceiling - so the decoder
-// refuses before a payload is sized.
-[[nodiscard]] DecodedImage decode_image(std::span<const std::uint8_t> bytes);
+// The decoder pixel bound one merged-token ceiling implies (the M7 cap ordering, wired into the
+// acquisition below): an image the ceiling accepts covers at most `max_merged_tokens` tiles, so
+// neither side needs more than `ceil(sqrt(max_merged_tokens))` tiles, and one ceil-cut adds at most
+// one partly-padded tile row and column. The bound is therefore
+// `(ceil(sqrt(max_merged_tokens)) + 1)^2 * tile^2` - 6.76 Mpx at the 4096 ceiling - and any image
+// past it is refused by `inspect_image()` before RGB8 is materialized, so no payload the cap
+// refuses is ever sized. An image the ceiling accepts (at most 6.5536 Mpx) always fits the bound.
+[[nodiscard]] std::uint64_t decoded_pixels_bound_within_cap(const VisionConfig& config,
+                                                            std::uint64_t max_merged_tokens);
+
+// The encoded-bytes bound of one acquisition when the caller carries no request-level budget of
+// its own: the house decoder's default (256 MiB).
+inline constexpr std::uint64_t kDefaultMaximumEncodedImageBytes = 256ULL << 20;
+
+// detect_image_format() followed by the house decode (first frame, EXIF applied) under the Policy
+// of `max_encoded_bytes` and the cap-derived `decoded_pixels_bound_within_cap(config,
+// max_merged_tokens)`, with `inspect_image()` run first so the decoder refuses before a payload is
+// sized (the Qwen front end's ordering, `qwen3_5/frontend/processor.cpp:433-441, 897-905`). Media
+// decode budget refusals keep the BudgetExceeded kind and their decoder wording, corrupt frames
+// become InvalidMedia, both as ImageError.
+[[nodiscard]] DecodedImage
+decode_image(const VisionConfig& config, std::span<const std::uint8_t> bytes,
+             std::uint64_t max_merged_tokens,
+             std::uint64_t max_encoded_bytes = kDefaultMaximumEncodedImageBytes);
 
 // The per-item merged-token ceiling of the Inkling 2 Vision path: the model value of
 // --max-vision-tokens, in merged (text) tokens of one image; see the cap paragraph above. The flag
@@ -172,13 +182,16 @@ static_assert(kMaximumVisionItemMergedTokens >= kMinimumMaxVisionTokens &&
 prepare_image_item(const VisionConfig& config, const RgbImage& image,
                    std::uint64_t max_merged_tokens = kMaximumVisionItemMergedTokens);
 
-// The whole single-image acquisition path: detect, decode, cap, prepare. The bytes are one
-// encoded image; an animated container contributes its base frame (APNG) or is refused by the
-// decoder as holding no frame (animated WebP, see the video paragraph). Video is D6-refused at the
-// request layer, and any t > 1 grid hits the pinned patch_row_count() refusal.
+// The whole single-image acquisition path: detect, inspect, decode (under the cap-derived Policy),
+// cap, prepare. The bytes are one encoded image; an animated container contributes its base frame
+// (APNG) or is refused by the decoder as holding no frame (animated WebP, see the video paragraph).
+// Video is D6-refused at the request layer, and any t > 1 grid hits the pinned patch_row_count()
+// refusal. The M8 request path passes the request's own `max_encoded_bytes` (its media budget);
+// the default is the house 256 MiB.
 [[nodiscard]] PreparedPatches
 prepare_encoded_image(const VisionConfig& config, std::span<const std::uint8_t> bytes,
-                      std::uint64_t max_merged_tokens = kMaximumVisionItemMergedTokens);
+                      std::uint64_t max_merged_tokens = kMaximumVisionItemMergedTokens,
+                      std::uint64_t max_encoded_bytes = kDefaultMaximumEncodedImageBytes);
 
 // Cross-check the stored `processor_config.json` bytes of the processor resource against the bound
 // `VisionConfig` and the compiled pixel pipeline (the Qwen front end's validate_pixel_pipeline is

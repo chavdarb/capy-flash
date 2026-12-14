@@ -14,7 +14,10 @@
 
 namespace ninfer::models::inkling2::loading {
 
-[[nodiscard]] Resources bind_resources(artifact::Binder& binder);
+// The frontend resources of the artifact: the Text component's files, and with the `vision`
+// component its stored `processor_config.json` (plan_load cross-checks those bytes against the
+// VisionConfig, frontend/image.h).
+[[nodiscard]] Resources bind_resources(artifact::Binder& binder, const Config& config);
 
 struct PendingWeight {
     artifact::ParameterReference reference;

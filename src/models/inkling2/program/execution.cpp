@@ -14,7 +14,9 @@
 #include "models/inkling2/execution/tp.h"
 #include "models/inkling2/program/program_impl.h"
 #include "models/inkling2/program/speculative/round.h"
+#include "models/inkling2/program/vision_prefill.h"
 #include "models/inkling2/state/visit_state.h"
+#include "models/load_options.h"
 #include "ninfer/ops/allreduce.h"
 #include "core/decode_graph.h"
 #include "ninfer/ops/argmax.h"
@@ -230,6 +232,33 @@ public:
             }
         }
         max_logits_ = std::int32_t(layout_.logit_columns);
+        // The Vision workspaces and the tower encoder (M7): one dedicated region per rank, the
+        // encoder's encode peak plus the item handoff behind it, and the receiver rank's handoff
+        // alone (program/vision_prefill.h; the qwen startup layout of the same family). They are
+        // never part of the forward work arena: the session writes the handoff outside the text
+        // arenas, and the splice reads it in stream order.
+        if (layout_.vision) {
+            const int vr                  = layout_.vision_rank;
+            const exec::Parameters& tower = *parameters_[at(vr)];
+            if (!tower.vision) {
+                throw std::logic_error("Inkling 2 Vision layout without a resident tower");
+            }
+            const VisionWorkspacePlan encoder =
+                plan_vision_workspace(layout_.vision_output_hidden, layout_.vision_max_merged,
+                                      layout_.vision_encode_peak_bytes);
+            const VisionWorkspacePlan receiver =
+                receiver_vision_workspace(layout_.vision_output_hidden, layout_.vision_max_merged);
+            for (int r = 0; r < tp_; ++r) {
+                vision_plans_[at(r)] = r == vr ? encoder : receiver;
+                const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+                vision_ws_[at(r)] =
+                    std::make_unique<DeviceBuffer>(vision_plans_[at(r)].capacity_bytes);
+                splice_columns_[at(r)] = std::make_unique<DeviceBuffer>(
+                    static_cast<std::size_t>(layout_.vision_max_merged) * 4);
+            }
+            vision_encoder_.emplace(*execution_.dev[at(vr)], tower.model, *tower.vision);
+            vision_.resize(lanes_);
+        }
         for (int r = 0; r < tp_; ++r) {
             const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
             LayoutBuilder builder;
@@ -279,6 +308,9 @@ public:
     }
 
     void release(std::uint32_t lane) noexcept override {
+        // The lane's Vision session first: its reference into the Program's lane data must die
+        // before the lane resets (program_impl.h Lane::media_prompt).
+        if (lane < vision_.size()) { vision_[lane].reset(); }
         if (lanes_ > 1 && owner_ == std::int32_t(lane)) { owner_ = -1; }
         unmap(lane);
     }
@@ -514,10 +546,60 @@ public:
                                    const ResolvedSamplingParameters* select) override {
         require_lane(lane);
         bind(lane);
+        // A Vision lane runs its prepared chunk: prepare_chunk is idempotent for the position the
+        // chunk cap already walked, and the run reaches this only with the capped length
+        // (prefill_chunk_limit). The encode of a first item's chunk happened in the session.
+        VisionChunk chunk;
+        if (vision_[lane] != nullptr) {
+            chunk =
+                vision_[lane]->prepare_chunk(position, static_cast<std::uint32_t>(tokens.size()));
+            if (static_cast<std::size_t>(chunk.length) != tokens.size()) {
+                throw std::logic_error("Inkling 2 Vision prefill does not run its prepared chunk");
+            }
+        }
         run(tokens, position, select != nullptr ? 1 : 0, select != nullptr && host_choice(*select),
-            drafts(lane));
+            drafts(lane), chunk.control != nullptr ? &chunk : nullptr);
         if (select == nullptr) { return std::nullopt; }
         return choose(*select, {}, position + std::uint32_t(tokens.size()) - 1U);
+    }
+
+    std::uint32_t prefill_chunk_limit(std::uint32_t lane, std::uint32_t position,
+                                      std::uint32_t nominal) override {
+        require_lane(lane);
+        if (vision_[lane] == nullptr) { return nominal; }
+        return static_cast<std::uint32_t>(vision_[lane]->prepare_chunk(position, nominal).length);
+    }
+
+    void set_vision(std::uint32_t lane, PreparedPromptData& prompt,
+                    VisionPrefillPlan plan) override {
+        require_lane(lane);
+        if (!layout_.vision) {
+            throw std::logic_error("Inkling 2 Vision session on a text-only execution");
+        }
+        const auto binding = [&](int r) {
+            return VisionRank{.device = &execution_.dev[at(r)].value(),
+                              .workspace =
+                                  DeviceSpan{vision_ws_[at(r)]->p, vision_ws_[at(r)]->bytes},
+                              .plan    = &vision_plans_[at(r)],
+                              .encoder = r == layout_.vision_rank ? &*vision_encoder_ : nullptr};
+        };
+        vision_[lane] =
+            tp_ == 2
+                ? std::make_unique<VisionPrefillSession>(layout_.vision_config, binding(0),
+                                                         binding(1), layout_.vision_rank, prompt,
+                                                         std::move(plan), vision_handoff_peak_)
+                : std::make_unique<VisionPrefillSession>(layout_.vision_config, binding(0), prompt,
+                                                         std::move(plan), vision_handoff_peak_);
+    }
+
+    void release_vision_payloads(std::uint32_t lane) noexcept override {
+        if (lane < vision_.size() && vision_[lane] != nullptr) {
+            vision_[lane]->release_encoded_payloads();
+        }
+    }
+
+    void clear_vision(std::uint32_t lane) noexcept override {
+        if (lane < vision_.size()) { vision_[lane].reset(); }
     }
 
     TokenId decode(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
@@ -847,11 +929,36 @@ private:
     // (BF16, and FP32 after the soft cap when `capped`). With `feed` and a drafter, the call's
     // states become the drafter's context.
     void run(std::span<const TokenId> tokens, std::uint32_t position, std::int32_t logit_columns,
-             bool capped, bool feed = false) {
+             bool capped, bool feed = false, const VisionChunk* vision = nullptr) {
         const auto T = static_cast<std::int32_t>(tokens.size());
         if (T == 0 || T > std::int32_t(layout_.prefill_chunk) || logit_columns > max_logits_ ||
             position + tokens.size() > layout_.capacity) {
             throw std::logic_error("Inkling 2 forward call exceeds its planned extent");
+        }
+        // The splice of a Vision chunk (execution/forward.h VisualSplice, the M6 embed scatter):
+        // the merged rows of the active item whose run overlaps [position, position + T), at
+        // chunk-relative columns. A run that straddles the chunk boundary contributes only its
+        // rows inside the chunk; the rest stays in the handoff for the next chunk.
+        exec::VisualSplice splice;
+        std::vector<std::int32_t> splice_host_columns;
+        std::int32_t splice_rows  = 0;
+        std::int32_t splice_begin = 0;
+        if (vision != nullptr && vision->control != nullptr) {
+            const std::uint32_t run_end =
+                vision->run_begin + static_cast<std::uint32_t>(vision->embeddings[0].ne[1]);
+            const std::uint32_t chunk_end = position + tokens.size();
+            const std::uint32_t first     = std::max(vision->run_begin, position);
+            const std::uint32_t last      = std::min(run_end, chunk_end);
+            if (first >= last) {
+                throw std::logic_error("Vision item run does not overlap its prefill chunk");
+            }
+            splice_begin = static_cast<std::int32_t>(first - vision->run_begin);
+            splice_rows  = static_cast<std::int32_t>(last - first);
+            splice_host_columns.resize(static_cast<std::size_t>(splice_rows));
+            std::iota(splice_host_columns.begin(), splice_host_columns.end(),
+                      static_cast<std::int32_t>(first - position));
+        } else {
+            vision = nullptr;
         }
         std::vector<std::int32_t> positions(tokens.size());
         std::iota(positions.begin(), positions.end(), std::int32_t(position));
@@ -865,14 +972,24 @@ private:
             positions_[at(r)]->copy_from_host(positions.data(), positions.size() * 4);
             ids[at(r)]              = Tensor(ids_[at(r)]->p, DType::I32, {T});
             position_tensors[at(r)] = Tensor(positions_[at(r)]->p, DType::I32, {T});
-            ranks[at(r)]            = {.config     = &rank_config_,
-                                       .parameters = parameters_[at(r)],
-                                       .work       = work_[at(r)].get(),
-                                       .stream     = stream(r),
-                                       .device     = execution_.dev[at(r)]->device,
-                                       .state      = state_[at(r)].get(),
-                                       .positions  = &position_tensors[at(r)],
-                                       .prefetch   = prefetch_[at(r)].get()};
+            if (vision != nullptr) {
+                // Both ranks hold the same merged rows (the session copied them to the receiver);
+                // each scatters its own copy over its own column indices.
+                splice_columns_[at(r)]->copy_from_host(splice_host_columns.data(),
+                                                       splice_host_columns.size() * 4);
+                splice.embeddings[at(r)] =
+                    vision->embeddings[at(r)].slice(1, splice_begin, splice_rows);
+                splice.columns[at(r)] =
+                    Tensor(splice_columns_[at(r)]->p, DType::I32, {splice_rows});
+            }
+            ranks[at(r)] = {.config     = &rank_config_,
+                            .parameters = parameters_[at(r)],
+                            .work       = work_[at(r)].get(),
+                            .stream     = stream(r),
+                            .device     = execution_.dev[at(r)]->device,
+                            .state      = state_[at(r)].get(),
+                            .positions  = &position_tensors[at(r)],
+                            .prefetch   = prefetch_[at(r)].get()};
         }
         // The drafter's context of the last calls first: this call's features replace them.
         if (feed && drafter_ && pending_width_ > 0) { catch_up(position); }
@@ -887,7 +1004,8 @@ private:
         capped_      = Tensor(capped_mem_->p, DType::FP32, {V, std::max(logit_columns, 1)});
         const ScopedCurrentDevice scope(execution_.dev[0]->device);
         forward.run(ids, exec::ForwardColumns{T, std::int32_t(position), logit_columns},
-                    exec::ForwardLogits{&logits_, capped ? &capped_ : nullptr});
+                    exec::ForwardLogits{&logits_, capped ? &capped_ : nullptr}, nullptr,
+                    vision != nullptr ? &splice : nullptr);
         for (int r = 0; r < tp_; ++r) {
             const ScopedCurrentDevice rank(execution_.dev[at(r)]->device);
             CUDA_CHECK(cudaStreamSynchronize(stream(r)));
@@ -1278,6 +1396,15 @@ private:
     std::array<std::unique_ptr<VisitState>, 2> state_;
     std::array<std::unique_ptr<WorkspaceArena>, 2> work_;
     std::array<std::unique_ptr<exec::PrefetchLane>, 2> prefetch_;
+    // Vision (--vision): the dedicated per-rank workspace and its plan (encode region and item
+    // handoff, or handoff alone on the receiving rank), the tower encoder of the vision rank,
+    // per-lane prefill sessions, the splice's device column indices, and the widest handoff this
+    // execution has copied.
+    std::array<VisionWorkspacePlan, 2> vision_plans_{};
+    std::array<std::unique_ptr<DeviceBuffer>, 2> vision_ws_, splice_columns_;
+    std::optional<exec::VisionEncoder> vision_encoder_;
+    std::vector<std::unique_ptr<VisionPrefillSession>> vision_;
+    std::size_t vision_handoff_peak_ = 0;
     std::unique_ptr<DeviceBuffer> logits_mem_, capped_mem_, argmax_mem_;
     Tensor logits_, capped_;
     // The drafter and its round (--spec mtp or dflash2 with the artifact's component).
@@ -1406,6 +1533,36 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
     layout.fixed_bytes = state.bytes - std::min(state.bytes, global_kv) + layout.workspace_bytes +
                          io + layout.image_bytes + layout.graph_allowance_bytes +
                          layout.draft_bytes;
+    // Vision (--vision): the per-item merged-token ceiling (--max-vision-tokens clamped to the
+    // registered 4096, the under-permission-only rule of frontend/image.h) and the dedicated
+    // per-rank workspace sized for it: the encoding rank's region is the tower's encode peak
+    // followed by the item handoff, the other rank's is the handoff alone
+    // (program/vision_prefill.h); both ranks allocate the encoder's capacity, plus the splice's
+    // column indices. All fixed bytes, beside the forward arena.
+    if (options.enable_vision) {
+        const auto& model_config = parameters.model.config();
+        if (!model_config.vision) {
+            throw std::invalid_argument("--vision: the artifact has no vision component");
+        }
+        const int tower_rank          = models::vision_rank(options);
+        const exec::Parameters* tower = rank_parameters[static_cast<std::size_t>(tower_rank)];
+        if (tower_rank < 0 || tower_rank >= tp || tower == nullptr || !tower->vision) {
+            throw std::invalid_argument(
+                "--vision: the Vision tower is not resident on the configured vision rank");
+        }
+        layout.vision                   = true;
+        layout.vision_rank              = tower_rank;
+        layout.vision_config            = *model_config.vision;
+        layout.vision_output_hidden     = static_cast<std::int32_t>(logical.hidden_size);
+        layout.vision_max_merged        = vision_item_token_ceiling(options);
+        layout.vision_encode_peak_bytes = exec::VisionEncoder::workspace_bytes(
+            layout.vision_config, *tower->vision, layout.vision_max_merged);
+        layout.fixed_bytes +=
+            plan_vision_workspace(layout.vision_output_hidden, layout.vision_max_merged,
+                                  layout.vision_encode_peak_bytes)
+                .capacity_bytes +
+            static_cast<std::size_t>(layout.vision_max_merged) * 4;
+    }
     return layout;
 }
 
