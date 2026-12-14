@@ -157,4 +157,53 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
+/**
+ * @brief Applies a bias-taking matrix projection: `out = BF16(FP32 accumulator + bias)`.
+ *
+ * @details The ideal result is the bias-free ideal above plus `FP32(bias_n)`, and the bias is added
+ * to the FP32 accumulator **before** the single BF16 output cast: the Op is exactly one rounding
+ * of `ideal + bias`. It is not linear-then-add_bias, which rounds the projection first and the sum
+ * second (two rounds). On the pinned CPU torch 2.15.0 the oracle's fused `F.linear(x, w, b)` and
+ * the split chain differ on 29 % of elements at rel L2 2.9e-3 at the Inkling 2 tower's projection
+ * shapes (inkling2-vision-plan.md §2.2 and §5 R2), above that model's 2e-3 stage gate, which is why
+ * every biased tower projection takes this form.
+ *
+ * @par Bias operand
+ * `bias` is contiguous, non-null, 16-byte-aligned BF16 `[N]` (`ne[1..3] == 1`), overlapping neither
+ * `x` nor `out` nor any weight plane; its element n belongs to output row n of every column.
+ *
+ * @par Supported execution domain
+ * The fused bias is implemented on the BF16 generic route (src/ops/linear/bf16/bf16_generic.cu),
+ * which serves every BF16 `[N,K]` the finite shape registry does not name -- the Inkling 2 tower's
+ * seven projection problems. Every other weight format, and the registered (tuned) BF16 problems,
+ * have no fused-bias route and are refused by name instead of silently dropping the bias; the
+ * caller uses the bias-free form plus ops::add_bias there, which is a different function.
+ * All tensor, weight, policy, workspace, and execution-domain requirements of the bias-free
+ * overload apply; the workspace capacity is the bias-free query's (zero for BF16).
+ *
+ * @param[in] x Contiguous BF16 input matrix `[K,T]`.
+ * @param[in] w Logical weight matrix `[N,K]` in a registered persistent format and layout.
+ * @param[in] bias Contiguous BF16 bias operand `[N]`.
+ * @param[out] out Contiguous BF16 output matrix `[N,T]`.
+ * @param[in] policy Permitted private activation-compute profiles.
+ * @param[in,out] workspace Caller-owned transient arena.
+ * @param[in] stream CUDA stream on which execution is enqueued.
+ */
+void linear(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out, LinearPolicy policy,
+            WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * @brief Applies the A16-only form of the bias-taking projection.
+ *
+ * @details Admits only A16 compute and requires no transient workspace; the bias operand and
+ * domain rules of the policy-bearing bias overload apply.
+ *
+ * @param[in] x Contiguous BF16 input matrix `[K,T]`.
+ * @param[in] w Logical weight matrix `[N,K]` in a registered persistent format and layout.
+ * @param[in] bias Contiguous BF16 bias operand `[N]`.
+ * @param[out] out Contiguous BF16 output matrix `[N,T]`.
+ * @param[in] stream CUDA stream on which execution is enqueued.
+ */
+void linear(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops

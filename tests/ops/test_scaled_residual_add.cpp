@@ -280,14 +280,21 @@ int run_empty_is_noop() {
 
     int failures = 0;
     try {
-        Tensor x_empty(device_x.data(), DType::BF16, {4, 0});
-        Tensor update_empty(device_update.data(), DType::BF16, {4, 0});
-        ops::scaled_residual_add(Tensor(device_gamma.data(), DType::BF16, {4}), x_empty,
-                                 update_empty, nullptr);
-        Tensor x_zero_d(device_x.data(), DType::BF16, {0, 3});
-        Tensor update_zero_d(device_update.data(), DType::BF16, {0, 3});
-        ops::scaled_residual_add(Tensor(device_gamma.data(), DType::BF16, {0}), x_zero_d,
-                                 update_zero_d, nullptr);
+        // Tensor's constructor refuses a zero extent, so the empty views are widened after
+        // construction (the Op validates ne itself and returns before any launch).
+        Tensor gamma_full(device_gamma.data(), DType::BF16, {4});
+        Tensor x_empty(device_x.data(), DType::BF16, {4, 1});
+        Tensor update_empty(device_update.data(), DType::BF16, {4, 1});
+        x_empty.ne[1]      = 0;
+        update_empty.ne[1] = 0;
+        ops::scaled_residual_add(gamma_full, x_empty, update_empty, nullptr);
+        Tensor gamma_zero(device_gamma.data(), DType::BF16, {1});
+        Tensor x_zero_d(device_x.data(), DType::BF16, {1, 3});
+        Tensor update_zero_d(device_update.data(), DType::BF16, {1, 3});
+        gamma_zero.ne[0]    = 0;
+        x_zero_d.ne[0]      = 0;
+        update_zero_d.ne[0] = 0;
+        ops::scaled_residual_add(gamma_zero, x_zero_d, update_zero_d, nullptr);
     } catch (const std::exception& error) {
         std::cerr << "scaled_residual_add rejected a zero-extent call: " << error.what() << '\n';
         ++failures;

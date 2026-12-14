@@ -95,13 +95,16 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
         // rotary_dim/4 by the height coordinate (positions column 0), each block restarting at
         // theta^0 with local exponent -2*(j%(rotary_dim/4))/(rotary_dim/2).
         //
-        // The contract computes phi as an FP32 product with FP32 sin/cos and gives each rotated
-        // value exactly one BF16 round; this oracle keeps the phase and the trigonometry in FP64,
-        // and both differences are inside the shared profile. With these fixtures the coordinates
-        // are at most 32, so an FP32 phase differs from the FP64 one by at most 32*2^-24 rad, and
-        // one BF16 output round is at most 2^-9 of a rotated value that never exceeds the norm of
-        // its input pair. Both are far below kRopePointwisePairRtol, which is why the interleaved
-        // pairing needs no second criterion.
+        // The contract computes phi as an FP32 product of the oracle's BF16-rounded inverse
+        // frequency and the position, with FP32 sin/cos, and gives each rotated value exactly one
+        // BF16 round; this oracle keeps the phase and the trigonometry in FP64, and both
+        // differences are inside the shared profile. With these fixtures the coordinates are at
+        // most 32, so an FP32 phase differs from the FP64 one by at most 32*2^-24 rad, and one BF16
+        // output round is at most 2^-9 of a rotated value that never exceeds the norm of its input
+        // pair. Both are far below kRopePointwisePairRtol, which is why the interleaved pairing
+        // needs no second criterion. The frequency is rounded to BF16 because the golden's rope
+        // buffer takes that rounding at the BF16 model load (rope.h; the rounded table reproduces
+        // the committed cos/sin to 6e-8, the exact FP32 table is up to 1.3e-3 away).
         const int pairs = geometry.rotary_dim / 2;
         const int block = geometry.rotary_dim / 4;
         for (int token = 0; token < geometry.tokens; ++token) {
@@ -111,7 +114,8 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
                     const double exponent =
                         -2.0 * static_cast<double>(pair % block) / static_cast<double>(pairs);
                     const double frequency =
-                        std::pow(static_cast<double>(geometry.theta), exponent);
+                        static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(
+                            std::pow(static_cast<double>(geometry.theta), exponent)))));
                     const double phase =
                         static_cast<double>(
                             positions[static_cast<std::size_t>(axis) * geometry.tokens + token]) *
@@ -499,10 +503,9 @@ int run_vision_packed_case() {
 
 // --- Vision axial 2-D (Inkling 2 Mini, head_dim = rotary_dim = 64) ----------------------------
 //
-// The committed route for this mode is a known-pending dispatch: rope.h states that the validated
-// D=64 geometry throws after full validation because no current launch detail expresses the
-// interleaved-adjacent pairing. These cases encode the final contract, so they are expected to run
-// red until the GPU-window kernel lands, and a throw is reported as a failure rather than a skip.
+// The committed route for this mode is the dedicated axial kernel (src/ops/kernel/rope.cuh): one
+// CTA per token, lane = adjacent pair, one warp per head. A throw is reported as a failure rather
+// than a skip, and every grid fixture also runs the split-half mutation control below.
 
 // (row, column) rows in the [T,2] layout of the Op: axis-major, axis 0 = height, axis 1 = width.
 // Row 0 is the CLS position (0,0); the rows*columns sub-patches follow in spatial-merge-block order
@@ -604,6 +607,42 @@ int verify_zero_position_identity(const std::string& label,
     return 0;
 }
 
+// Mutation control. The split-half axial rotation (the same frequency table, pairing (i, i+32)
+// instead of the adjacent (2j, 2j+1)) is what the generic split-half kernel would have applied to
+// this geometry. It must violate the shared RoPE profile on the same fixture; otherwise these
+// cases could not tell the interleaved pairing from the split-half one.
+std::vector<double> split_half_axial(const std::vector<float>& input,
+                                     const std::vector<int>& positions, const Geometry& geometry,
+                                     int heads) {
+    std::vector<double> output(input.begin(), input.end());
+    const int half  = geometry.rotary_dim / 2;
+    const int block = geometry.rotary_dim / 4;
+    for (int token = 0; token < geometry.tokens; ++token) {
+        for (int head = 0; head < heads; ++head) {
+            for (int pair = 0; pair < half; ++pair) {
+                const int axis = pair < block ? 1 : 0;
+                const double frequency =
+                    std::pow(static_cast<double>(geometry.theta),
+                             -2.0 * static_cast<double>(pair % block) / static_cast<double>(half));
+                const double phase =
+                    static_cast<double>(
+                        positions[static_cast<std::size_t>(axis) * geometry.tokens + token]) *
+                    frequency;
+                const double cosine  = std::cos(phase);
+                const double sine    = std::sin(phase);
+                const std::size_t lo = dense_index(geometry.head_dim, heads, token, head, pair);
+                const std::size_t hi =
+                    dense_index(geometry.head_dim, heads, token, head, pair + half);
+                const double first  = static_cast<double>(input[lo]);
+                const double second = static_cast<double>(input[hi]);
+                output[lo]          = first * cosine - second * sine;
+                output[hi]          = second * cosine + first * sine;
+            }
+        }
+    }
+    return output;
+}
+
 int run_vision_axial_pair_case(const Geometry& geometry, int q_heads, int k_heads,
                                const std::vector<int>& positions, int q_padding = 0,
                                int k_padding = 0) {
@@ -668,6 +707,21 @@ int run_vision_axial_pair_case(const Geometry& geometry, int q_heads, int k_head
                                               q_heads, tokens, q_stride, positions);
     failures += verify_zero_position_identity(label + " k", k_got, k_bits, geometry.head_dim,
                                               k_heads, tokens, k_stride, positions);
+    // A fixture whose every position is (0,0) makes both pairings the identity, so it cannot
+    // discriminate; the mutation control runs on the fixtures that carry a real grid.
+    const bool any_position =
+        std::any_of(positions.begin(), positions.end(), [](int value) { return value != 0; });
+    if (any_position) {
+        const int rejected = verify_rope_profile(label + " split-half mutation",
+                                                 split_half_axial(q, positions, geometry, q_heads),
+                                                 q_expected, q, geometry, q_heads);
+        if (rejected == 0) {
+            std::cerr << label
+                      << ": split-half pairing passed the profile; the fixture does not "
+                         "separate it from the interleaved pairing\n";
+            ++failures;
+        }
+    }
     failures += verify_exact((label + " positions").c_str(),
                              from_device<int>(position_device.data(), positions.size()), positions);
     failures += q_device.verify_guards(label + " q guards");
@@ -794,7 +848,7 @@ int run_vision_axial_packed_case(int rows, int columns) {
 }
 
 // Domain rejections of the axial mode. These are host-side wrapper checks: they hold with or
-// without the pending kernel, and none of them is the pending dispatch itself.
+// without any device dispatch (the wrapper validates them from metadata).
 int run_vision_axial_rejections() {
     constexpr int kTokens = 5;
     DeviceBuffer positions(2 * kTokens * sizeof(int));
@@ -807,11 +861,11 @@ int run_vision_axial_rejections() {
         try {
             call();
         } catch (const std::invalid_argument& error) {
-            // A rejection that comes from the pending-kernel dispatch would mean the case is really
-            // inside the registered domain, so it must not count as a domain rejection.
-            if (std::string(error.what()).find("pending") != std::string::npos) {
-                std::cerr << "rope case rejected only because the kernel is pending: " << what
-                          << '\n';
+            // A metadata-only rejection; a case that is really inside the registered domain must
+            // not pass as a domain rejection.
+            if (std::string(error.what()).find("kernel") != std::string::npos) {
+                std::cerr << "rope case rejected by a dispatch check rather than its metadata: "
+                          << what << '\n';
                 ++failures;
             }
             return;
@@ -902,11 +956,15 @@ int run_vision_axial_rejections() {
     expect("the single form with head_dim 64 and rotary_dim 32",
            [&] { ops::rope(positions_2d, 32, kVisionTheta, q64, nullptr); });
 
-    // A zero-extent call is a no-op before the dispatch point, so it must not throw.
+    // A zero-extent call is a no-op before the dispatch point, so it must not throw. Tensor's
+    // constructor refuses a zero extent, so the empty views are widened after construction.
     try {
-        const Tensor empty_positions(positions.p, DType::I32, {0, 2});
-        Tensor q_empty(tensor.p, DType::BF16, {64, 16, 0});
-        Tensor k_empty(tensor.p, DType::BF16, {64, 16, 0});
+        Tensor empty_positions(positions.p, DType::I32, {1, 2});
+        Tensor q_empty(tensor.p, DType::BF16, {64, 16, 1});
+        Tensor k_empty(tensor.p, DType::BF16, {64, 16, 1});
+        empty_positions.ne[0] = 0;
+        q_empty.ne[2]         = 0;
+        k_empty.ne[2]         = 0;
         ops::rope(empty_positions, 64, kVisionTheta, q_empty, k_empty, nullptr);
         ops::rope(empty_positions, 64, kVisionTheta, q_empty, nullptr);
     } catch (const std::exception& error) {
@@ -956,9 +1014,8 @@ int main() {
 
     // Inkling 2 Mini Vision axial 2-D: D = rotary_dim = 64, adjacent interleaved pairs, the width
     // coordinate driving the first 16 frequencies and the height coordinate the second 16. The
-    // committed route throws after full validation (rope.h: "vision axial 2-D D=64 kernel
-    // pending"), so the execution cases below are expected to stay red until the GPU-window
-    // kernel lands; the domain rejections and the zero-extent no-op are host logic and pass now.
+    // geometry table below includes the golden's 12x12 fixture (145 rows) and a 32x32 patch grid;
+    // the domain rejections and the zero-extent no-op are host-side wrapper logic.
     failures += run_vision_axial_rejections();
     failures += run_vision_axial_pair_case(vision_axial_geometry("vision axial cls", 1), 16, 16,
                                            make_vision_axial_positions(0, 0));

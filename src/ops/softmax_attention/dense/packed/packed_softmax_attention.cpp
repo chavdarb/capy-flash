@@ -80,17 +80,12 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     if (segment_length <= 0 || tokens % segment_length != 0) {
         throw std::invalid_argument("packed_softmax_attention: invalid uniform segment length");
     }
-    if (geometry.head_dim == kInklingVisionHeadDim) {
-        // Dispatch point for the Inkling 2 Mini vision profile (softmax_attention.h). The packed
-        // flash kernel is built for D=72: ops/softmax_attention/dense/packed/kernel.cuh fixes
-        // kPackedAttentionHeadDim=72, kPackedAttentionPaddedD=128 and the ceil(72/16) QK
-        // fragment count, and the launcher grid fixes kPackedAttentionHeads, so
-        // detail::packed_attention_uniform_launch cannot express D=64. The implementation step
-        // adds a D=64 route (plan D4: a vision_kernel<64,8>-style specialization); until then the
-        // validated D=64 profile must throw here rather than launch a wrong-geometry kernel.
-        throw std::invalid_argument("packed_softmax_attention: D=64 kernel pending");
-    }
-    detail::packed_attention_uniform_launch(q, k, v, segment_length, out, stream);
+    // D=72 (Qwen3.8 vision) and D=64 (Inkling 2 Mini vision) are the same packed flash kernel at
+    // their padded head dimensions; the D=64 route keeps the pinned form of softmax_attention.h
+    // and tools/inkling2_vision/README.md answer (g): BF16-rounded unnormalized exponentials,
+    // FP32 denominator and FP32-accumulated P*V, one BF16 output round.
+    detail::packed_attention_uniform_launch(q, k, v, geometry.head_dim, segment_length, out,
+                                            stream);
 }
 
 } // namespace ninfer::ops

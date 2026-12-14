@@ -56,6 +56,64 @@ void validate_linear_policy(LinearPolicy policy) {
     throw std::invalid_argument("linear: invalid compute policy");
 }
 
+// Names the weight route a refused fused-bias call would have taken.
+const char* qtype_name(QType qtype) {
+    switch (qtype) {
+    case QType::Q4_G64_FP16:
+        return "Q4_G64_FP16";
+    case QType::Q5_G64_FP16:
+        return "Q5_G64_FP16";
+    case QType::Q6_G64_FP16:
+        return "Q6_G64_FP16";
+    case QType::Q8_G32_FP16:
+        return "Q8_G32_FP16";
+    case QType::BF16:
+        return "BF16";
+    case QType::FP32:
+        return "FP32";
+    case QType::INT32:
+        return "INT32";
+    case QType::NVFP4:
+        return "NVFP4";
+    case QType::FP8_E4M3FN_ROW_BF16:
+        return "FP8_E4M3FN_ROW_BF16";
+    case QType::MXFP8_E4M3FN_G32_UE8M0:
+        return "MXFP8_E4M3FN_G32_UE8M0";
+    case QType::NVFP4_ROW_E4M3_G16:
+        return "NVFP4_ROW_E4M3_G16";
+    case QType::GGUF_IQ3_XXS:
+        return "GGUF_IQ3_XXS";
+    case QType::GGUF_IQ4_NL:
+        return "GGUF_IQ4_NL";
+    case QType::GGUF_IQ3_S:
+        return "GGUF_IQ3_S";
+    case QType::GGUF_IQ2_S:
+        return "GGUF_IQ2_S";
+    case QType::GGUF_IQ4_XS:
+        return "GGUF_IQ4_XS";
+    case QType::GGUF_Q2_0:
+        return "GGUF_Q2_0";
+    case QType::Q3_G128_FP16:
+        return "Q3_G128_FP16";
+    }
+    return "unknown";
+}
+
+void validate_bias_operand(const Tensor& bias, const Weight& w) {
+    if (bias.dtype != DType::BF16) {
+        throw std::invalid_argument("linear: bias operand must be BF16");
+    }
+    if (bias.ne[0] != w.n || bias.ne[1] != 1 || bias.ne[2] != 1 || bias.ne[3] != 1) {
+        throw std::invalid_argument("linear: bias operand must be [N] of the weight's output rows");
+    }
+    if (!bias.is_contiguous()) {
+        throw std::invalid_argument("linear: bias operand must be contiguous");
+    }
+    if (!aligned_to(bias.data, 16)) {
+        throw std::invalid_argument("linear: bias operand must be non-null and 16-byte aligned");
+    }
+}
+
 } // namespace
 
 namespace detail {
@@ -93,7 +151,17 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 }
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                     WorkspaceArena* workspace, cudaStream_t stream) {
+                     WorkspaceArena* workspace, cudaStream_t stream, const Tensor* bias) {
+    if (bias != nullptr) {
+        // The fused bias lives on the BF16 generic route only; every other route refuses by name
+        // instead of producing a projection without the bias.
+        if (w.qtype != QType::BF16) {
+            throw std::invalid_argument(std::string("linear: the fused bias operand has no ") +
+                                        qtype_name(w.qtype) + " route");
+        }
+        detail::bf16_bias_dispatch(x, w, *bias, out, stream);
+        return;
+    }
     switch (w.qtype) {
     case QType::Q3_G128_FP16: {
         // A16 for T < 64; prefill widths take the A8 route when it is enabled (NINFER_Q3_A8),
@@ -208,6 +276,20 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     detail::validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     detail::dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream);
+}
+
+void linear(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out, LinearPolicy policy,
+            WorkspaceArena& workspace, cudaStream_t stream) {
+    detail::validate_linear_semantics(x, w, out, policy);
+    validate_bias_operand(bias, w);
+    detail::dispatch_linear(x, w, out, policy, &workspace, stream, &bias);
+}
+
+void linear(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
+            cudaStream_t stream) {
+    detail::validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
+    validate_bias_operand(bias, w);
+    detail::dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream, &bias);
 }
 
 // Two-device (tp 2) column- and row-parallel linear, declared in ninfer/ops/tp2/linear.h.

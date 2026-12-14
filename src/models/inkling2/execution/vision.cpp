@@ -19,6 +19,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::models::inkling2::execution {
 namespace {
@@ -261,9 +262,12 @@ void VisionEncoder::encode(const VisionItemView& item, Tensor& output, DeviceSpa
 
     const auto tap = [&](const char* stage, std::uint32_t layer, const Tensor& value) {
         if (sink == nullptr) { return; }
-        const auto name = layer == kStageHead
-                              ? std::string_view(stage)
-                              : (std::string("layer") + std::to_string(layer) + "_" + stage);
+        // The stage name must outlive the view: the conditional's common type is string_view, so
+        // binding it straight to the temporary string would leave a dangling name.
+        const std::string owned =
+            layer == kStageHead ? std::string(stage)
+                                : (std::string("layer") + std::to_string(layer) + "_" + stage);
+        const std::string_view name(owned);
         if (sink->wants(name)) { sink->capture(name, value, device_.stream); }
     };
 
@@ -296,12 +300,34 @@ void VisionEncoder::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         WorkspaceArena scratch(scratch_region.bind(workspace));
         ops::linear(x, p.weight, out, p.policy, scratch, stream);
     };
+    // Every biased tower projection (q/k/v, out, fc1, fc2) adds its bias to the FP32 accumulator
+    // before the one BF16 output cast, as the oracle's F.linear(x, w, b) does. linear->add_bias
+    // rounds twice; on the pinned CPU torch 2.15.0 the two forms differ on 29% of elements at
+    // rel L2 2.9e-3 (plan 2.2, R2), above this tower's 2e-3 stage gate. add_bias stays only for
+    // the CLS row, whose operand the oracle itself rounds before the add.
+    const auto project_biased = [&](const Tensor& x, const VisionLinearParameters& p,
+                                    const Tensor& bias, Tensor& out,
+                                    const LayoutRegion& scratch_region) {
+        WorkspaceArena scratch(scratch_region.bind(workspace));
+        ops::linear(x, p.weight, bias, out, p.policy, scratch, stream);
+    };
 
     // The embedding stage: patchify the payload rows into the segment behind the class column,
     // add the interpolated position table in place, then prepend the class token. The payload is
     // already row-major [patches, patch_width], so the [patch_width, patches] view is zero-copy,
     // and the patchify linear carries no bias (weights.h).
-    copy_host(control.rope_positions.data(), rope_positions, stream);
+    // The control table is token-major (rope_positions[t] = (row, col), the golden's [T,2] layout
+    // and plan 2.4), while the rope Op's 2-D storage is axis-major:
+    // positions[axis * tokens + token], the convention of the shipped Vision2D kernel and every
+    // 2-D/3-D caller (the [T,2] shape labels the extents, not the scalar order). Reorder on the
+    // host; the extents are 2 * segment ints.
+    std::vector<std::int32_t> rope_axis_major(static_cast<std::size_t>(2) * segment);
+    for (std::int32_t token = 0; token < segment; ++token) {
+        rope_axis_major[std::size_t(token)] = control.rope_positions[std::size_t(2) * token];
+        rope_axis_major[std::size_t(segment) + token] =
+            control.rope_positions[std::size_t(2) * token + 1];
+    }
+    copy_host(rope_axis_major.data(), rope_positions, stream);
     copy_host(item.patches.data(), payload, stream);
     copy_host(control.table_indices.data(), table_indices, stream);
     copy_host(control.table_weights.data(), table_weights, stream);
@@ -349,12 +375,12 @@ void VisionEncoder::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             // Three separate projections (one parent each) rather than a fused QKV: the tower's
             // converter stores every tensor verbatim, and prepare_linear_weight's rows need one
             // contiguous parent.
-            project(norm, block.attention_query, query, layout.attention_scratch);
-            ops::add_bias(block.attention_query_bias, query, stream);
-            project(norm, block.attention_key, key, layout.attention_scratch);
-            ops::add_bias(block.attention_key_bias, key, stream);
-            project(norm, block.attention_value, value, layout.attention_scratch);
-            ops::add_bias(block.attention_value_bias, value, stream);
+            project_biased(norm, block.attention_query, block.attention_query_bias, query,
+                           layout.attention_scratch);
+            project_biased(norm, block.attention_key, block.attention_key_bias, key,
+                           layout.attention_scratch);
+            project_biased(norm, block.attention_value, block.attention_value_bias, value,
+                           layout.attention_scratch);
             Tensor q(query.data, DType::BF16, {v_heads, heads, segment});
             Tensor k(key.data, DType::BF16, {v_heads, heads, segment});
             Tensor t(value.data, DType::BF16, {v_heads, heads, segment});
@@ -364,20 +390,18 @@ void VisionEncoder::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                           extent(control.plan.segment_length, "segment"),
                                           attended_heads, stream);
         }
-        project(attended, block.attention_output, projected, layout.attention_scratch);
-        ops::add_bias(block.attention_output_bias, projected, stream);
+        project_biased(attended, block.attention_output, block.attention_output_bias, projected,
+                       layout.attention_scratch);
         tap("attn", index, projected);
         ops::scaled_residual_add(block.layerscale_1, state, projected, stream);
         {
             ops::layer_norm(state, block.norm2_weight, block.norm2_bias, config_.layer_norm_eps,
                             norm, stream);
             tap("ln2", index, norm);
-            project(norm, block.mlp_fc1, up, layout.mlp_scratch);
+            project_biased(norm, block.mlp_fc1, block.mlp_fc1_bias, up, layout.mlp_scratch);
         }
-        ops::add_bias(block.mlp_fc1_bias, up, stream);
         ops::gelu(up, ops::GeluMode::Exact, stream);
-        project(up, block.mlp_fc2, down, layout.mlp_scratch);
-        ops::add_bias(block.mlp_fc2_bias, down, stream);
+        project_biased(up, block.mlp_fc2, block.mlp_fc2_bias, down, layout.mlp_scratch);
         tap("mlp", index, down);
         ops::scaled_residual_add(block.layerscale_2, state, down, stream);
         tap("out", index, state);

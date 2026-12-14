@@ -122,12 +122,11 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
         throw std::invalid_argument("rope: q/k data must be non-null");
     }
     if (axes == 2 && rotary_dim == kVisionAxialDim) {
-        // Dispatch point for the Vision axial 2-D D=64 mode (rope.h). The fixed Vision2D kernel
-        // is hardcoded to D=72 and the generic kernel rotates split-half pairs (pair, pair+half),
-        // so no existing launch detail can express the interleaved-adjacent D=64 pairing. Until
-        // the implementation step adds that kernel, the validated geometry must throw here
-        // instead of falling through to a wrong-pairing rotation.
-        throw std::invalid_argument("rope: vision axial 2-D D=64 kernel pending");
+        // Vision axial 2-D D=64: adjacent interleaved pairs over the whole head, the width
+        // coordinate driving the first 16 pairs and the height the second 16 (rope.h). No
+        // split-half launch detail expresses that pairing, so it has its own kernel.
+        detail::rope_vision_axial_launch(positions, theta, q, k, stream);
+        return;
     }
     detail::rope_launch(positions, rotary_dim, theta, q, k, stream);
 }
@@ -147,8 +146,9 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaS
     require_positions_storage(positions);
     if (x.data == nullptr) { throw std::invalid_argument("rope: tensor data must be non-null"); }
     if (axes == 2 && rotary_dim == kVisionAxialDim) {
-        // Same dispatch point as the q/k form: the D=64 interleaved axial kernel is pending.
-        throw std::invalid_argument("rope: vision axial 2-D D=64 kernel pending");
+        // Same geometry as the q/k form: the single-tensor route rotates one plane.
+        detail::rope_vision_axial_single_launch(positions, theta, x, stream);
+        return;
     }
     detail::rope_single_launch(positions, rotary_dim, theta, x, stream);
 }

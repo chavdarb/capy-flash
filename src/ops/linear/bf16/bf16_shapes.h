@@ -24,4 +24,9 @@ template <int Rows, int K>
 // Generic BF16 A16 linear (bf16_generic.cu) for every shape the registry does not name.
 void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
+// The same route with the fused bias operand (ops::linear): bias is BF16 [N] and is added to the
+// FP32 accumulator before the single BF16 output cast.
+void launch_bf16_generic_bias(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
+                              cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

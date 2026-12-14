@@ -79,10 +79,11 @@ struct CausalAttentionExecutionEnvelope {
  * BF16 inputs and output, FP32 scores, exponents rounded to BF16 before the P*V multiply, FP32
  * denominator and FP32-accumulated P*V. On the pinned CPU torch the golden's SDPA selects its
  * flash backend; FP32 probabilities and the eager BF16-normalized-probability form are both
- * observably different functions and are not the target. The D=64 kernel is not implemented yet:
- * after full validation that profile throws (see the dispatch point in
- * src/ops/softmax_attention/dense/packed/packed_softmax_attention.cpp) because the packed flash
- * kernel hardcodes D=72.
+ * observably different functions and are not the target. Both profiles are one flash kernel at
+ * their padded head dimension (128 for D=72, 64 for D=64;
+ * src/ops/softmax_attention/dense/packed/kernel.cuh), and the D=64 fixture in
+ * tests/ops/softmax_attention/packed.cpp separates all three forms from the FP64 dense
+ * mathematics.
  */
 void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               AttentionHeadGeometry geometry, float scale,

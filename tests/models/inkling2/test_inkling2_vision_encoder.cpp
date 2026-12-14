@@ -17,10 +17,9 @@
 // product; its rounding is qualified by that Op's FP64-oracle test), and *_merged_f32 is the
 // informational FP32 run; the FP64 oracle covers the accuracy bound instead.
 //
-// EXPECTED RED on a GPU until the two pinned pending kernels land (the axial D=64 rope mode in
-// src/ops/wrapper/rope.cpp and the packed attention in src/ops/softmax_attention/dense/packed):
-// an encode of a real item throws "kernel pending" there. The composition, workspace and every
-// other Op are qualified by this test the moment those kernels exist.
+// The tower's biased projections use ops::linear's fused bias (one BF16 round of
+// BF16(FP32 accumulator + bias)), the axial D=64 rope and the D=64 packed attention of the pinned
+// SDPA form; the composition, workspace and every other Op are qualified by this test.
 //
 // The artifact is not built here (tools/convert/inkling2.py with the vision component); without
 // NINFER_TEST_INKLING2_VISION_ARTIFACT the test skips (77). One CUDA device.
@@ -40,6 +39,7 @@
 
 #include <array>
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -63,29 +63,6 @@ namespace {
 constexpr double kStageRelL2       = 2.0e-3;
 constexpr double kMergedRelL2Bound = 1.2801e-2;
 
-// The encoder's stage names and the fixture member holding each golden (val6x6, the full tower;
-// the smaller fixtures exist too but val6x6 exercises every stage, including a 145-row segment).
-constexpr struct {
-    const char* stage;
-    const char* file;
-    const char* member;
-} kStages[] = {
-    {"embed", "val6x6_embed_bf16.npz", "embed"},
-    {"prenorm", "val6x6_prenorm_bf16.npz", "prenorm"},
-    {"layer0_ln1", "val6x6_layer00_ln1_bf16.npz", "l0_ln1"},
-    {"layer0_attn", "val6x6_layer00_attn_bf16.npz", "l0_attn"},
-    {"layer0_ln2", "val6x6_layer00_ln2_bf16.npz", "l0_ln2"},
-    {"layer0_mlp", "val6x6_layer00_mlp_bf16.npz", "l0_mlp"},
-    {"layer0_out", "val6x6_layer00_bf16.npz", "layer0"},
-    {"layer11_out", "val6x6_layer11_bf16.npz", "layer11"},
-    {"layer22_out", "val6x6_layer22_bf16.npz", "layer22"},
-    {"merger_fc1", "val6x6_merger_fc1_bf16.npz", "fc1"},
-    {"merger_gelu", "val6x6_merger_gelu_bf16.npz", "gelu"},
-    {"merged", "val6x6_merged_bf16.npz", "merged"},
-};
-
-constexpr int kStageCount = static_cast<int>(sizeof(kStages) / sizeof(kStages[0]));
-
 // val6x6: one 6 x 6 tile grid, 144 sub-patches, one class token, 36 merged text tokens. The
 // fixture's tile side is 40 (merge 2, patch 20), so the tower payload is the tile pixels split
 // into sub-patches in merge-block order - the same split as tools/inkling2_vision's
@@ -100,11 +77,83 @@ constexpr std::int32_t kSegment  = kPatches + 1;             // 145 with the cla
 constexpr std::int32_t kMerged   = kTiles;                   // 36 text tokens
 constexpr std::int32_t kHidden   = 2304;                     // the tower's text width
 
+// The encoder's stage names and the fixture member holding each golden (val6x6, the full tower;
+// the smaller fixtures exist too but val6x6 exercises every stage, including a 145-row segment).
+constexpr struct {
+    const char* stage;
+    const char* file;
+    const char* member;
+    std::int32_t columns; // segment for every tower stage, merged tokens for the merger stages
+} kStages[] = {
+    {"embed", "val6x6_embed_bf16.npz", "embed", kSegment},
+    {"prenorm", "val6x6_prenorm_bf16.npz", "prenorm", kSegment},
+    {"layer0_ln1", "val6x6_layer00_ln1_bf16.npz", "l0_ln1", kSegment},
+    {"layer0_attn", "val6x6_layer00_attn_bf16.npz", "l0_attn", kSegment},
+    {"layer0_ln2", "val6x6_layer00_ln2_bf16.npz", "l0_ln2", kSegment},
+    {"layer0_mlp", "val6x6_layer00_mlp_bf16.npz", "l0_mlp", kSegment},
+    {"layer0_out", "val6x6_layer00_bf16.npz", "layer0", kSegment},
+    {"layer11_out", "val6x6_layer11_bf16.npz", "layer11", kSegment},
+    {"layer22_out", "val6x6_layer22_bf16.npz", "layer22", kSegment},
+    {"merger_fc1", "val6x6_merger_fc1_bf16.npz", "fc1", kMerged},
+    {"merger_gelu", "val6x6_merger_gelu_bf16.npz", "gelu", kMerged},
+    {"merged", "val6x6_merged_bf16.npz", "merged", kMerged},
+};
+
+constexpr int kStageCount = static_cast<int>(sizeof(kStages) / sizeof(kStages[0]));
+
 int failures = 0;
 
 void fail(const std::string& what) {
     std::printf("FAIL: %s\n", what.c_str());
     ++failures;
+}
+
+// Where a failing stage's error sits, so a diagnosis starts from data: per-column rel L2 (the
+// worst five) and per-64-row-block rel L2. Both operand vectors are the BF16-promoted values of
+// one stage, [rows, columns] with the column as the outer index.
+void report_stage_error_shape(const std::string& stage, const std::vector<float>& got,
+                              const std::vector<float>& expected, std::int32_t columns) {
+    if (columns <= 0 || got.size() != expected.size() ||
+        got.size() % static_cast<std::size_t>(columns) != 0) {
+        return;
+    }
+    const std::size_t rows = got.size() / static_cast<std::size_t>(columns);
+    std::vector<double> column_error(static_cast<std::size_t>(columns), 0.0);
+    std::vector<double> column_norm(static_cast<std::size_t>(columns), 0.0);
+    const std::size_t blocks = (rows + 63) / 64;
+    std::vector<double> block_error(blocks, 0.0);
+    std::vector<double> block_norm(blocks, 0.0);
+    double total_error = 0.0, total_norm = 0.0;
+    for (std::size_t column = 0; column < static_cast<std::size_t>(columns); ++column) {
+        for (std::size_t row = 0; row < rows; ++row) {
+            const std::size_t index = column * rows + row;
+            const double delta      = double(got[index]) - double(expected[index]);
+            column_error[column] += delta * delta;
+            column_norm[column] += double(expected[index]) * double(expected[index]);
+            block_error[row / 64] += delta * delta;
+            block_norm[row / 64] += double(expected[index]) * double(expected[index]);
+            total_error += delta * delta;
+            total_norm += double(expected[index]) * double(expected[index]);
+        }
+    }
+    std::vector<std::size_t> order(static_cast<std::size_t>(columns));
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return column_error[a] * column_norm[b] > column_error[b] * column_norm[a];
+    });
+    std::printf("  shape %s rows=%zu columns=%d total rel=%.3e\n", stage.c_str(), rows, columns,
+                std::sqrt(total_error / total_norm));
+    std::printf("  worst columns:");
+    for (std::size_t i = 0; i < std::min<std::size_t>(5, order.size()); ++i) {
+        const std::size_t column = order[i];
+        std::printf(" #%zu=%.2e", column, std::sqrt(column_error[column] / column_norm[column]));
+    }
+    std::printf("\n  row blocks(64):");
+    for (std::size_t block = 0; block < blocks; ++block) {
+        if (block_norm[block] == 0.0) continue;
+        std::printf(" [%zu]=%.2e", block * 64, std::sqrt(block_error[block] / block_norm[block]));
+    }
+    std::printf("\n");
 }
 
 std::string fixture_dir() {
@@ -238,14 +287,19 @@ int main(int argc, char** argv) {
     const auto& index_golden  = tables.at("interp_indices");
     const auto& weight_golden = tables.at("interp_weights");
 
-    ExecutionContext execution(std::vector<int>{0});
+    // The real artifact stores the dense Text backbone and the output head split for tp 2, so the
+    // tower runs beside both halves on the two cards (the tower itself is held whole by rank 0:
+    // options.vision_rank). A tp 1 load of this artifact needs the whole 20.97 GB on one card.
+    ExecutionContext execution(std::vector<int>{0, 1});
     const ScopedCurrentDevice scope(0);
     artifact::Reader reader(artifact);
     models::LoadOptions options{};
-    options.vision     = true;
-    auto plan          = ink::plan_load(reader, options);
-    auto model         = ink::materialize_model(std::move(plan), execution);
-    const auto& config = model->config();
+    options.vision      = true;
+    options.tp          = 2;
+    options.vision_rank = 0;
+    auto plan           = ink::plan_load(reader, options);
+    auto model          = ink::materialize_model(std::move(plan), execution);
+    const auto& config  = model->config();
     if (!config.vision) {
         fail("the artifact has no vision component: reconvert with the vision component");
         return 1;
@@ -304,7 +358,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    exec::VisionEncoder encoder(execution.primary(), *model, *parameters.vision);
+    exec::VisionEncoder encoder(*execution.dev[0], *model, *parameters.vision);
     DeviceBuffer workspace(
         exec::VisionEncoder::workspace_bytes(*config.vision, *parameters.vision, kMerged));
     DeviceBuffer output_mem(std::size_t(kHidden) * std::size_t(kMerged) * 2);
@@ -318,8 +372,6 @@ int main(int argc, char** argv) {
     try {
         encoder.encode(view, output, DeviceSpan{workspace.p, workspace.bytes}, &sink);
     } catch (const std::exception& error) {
-        // Expected until the D=64 axial rope and packed attention kernels land (test header);
-        // anything else is equally a failure of this qualification.
         fail(std::string("the tower encode threw: ") + error.what());
         return 1;
     }
@@ -331,7 +383,11 @@ int main(int argc, char** argv) {
             fail(std::string("the encoder never offered stage ") + stage.stage);
             continue;
         }
-        const NpyArray& golden = read_npz(fixture_dir() + stage.file).at(stage.member);
+        // The NpzFile must outlive the member reference: at() returns a subobject of the
+        // temporary, which statement-scope lifetime extension does not cover (a dangling read here
+        // silently compared against a reused buffer).
+        const NpzFile stage_file = read_npz(fixture_dir() + stage.file);
+        const NpyArray& golden   = stage_file.at(stage.member);
         if (found->second.size() != golden.bytes.size()) {
             fail(std::string("stage ") + stage.stage + " has " +
                  std::to_string(found->second.size()) + " bytes, the fixture has " +
@@ -342,13 +398,16 @@ int main(int argc, char** argv) {
         if (!(distance <= kStageRelL2)) {
             fail(std::string("stage ") + stage.stage + " rel L2 " + std::to_string(distance) +
                  " exceeds the 2e-3 gate");
+            report_stage_error_shape(stage.stage, promote_bf16(found->second),
+                                     promote_bf16(golden.bytes), stage.columns);
         } else {
             std::printf("stage %-14s rel L2 %.3e\n", stage.stage, distance);
         }
     }
 
     if (const auto merged = sink.captured.find("merged"); merged != sink.captured.end()) {
-        const NpyArray& oracle = read_npz(fixture_dir() + "val6x6_merged_f64.npz").at("merged");
+        const NpzFile oracle_file = read_npz(fixture_dir() + "val6x6_merged_f64.npz");
+        const NpyArray& oracle    = oracle_file.at("merged");
         if (oracle.shape != std::vector<std::int64_t>{kMerged, kHidden}) {
             fail("the FP64 oracle is not float64 [36, 2304]");
         }
