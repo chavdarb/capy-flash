@@ -158,9 +158,11 @@ Stage → op mapping (`src/models/inkling2/` owns the spine):
 | Merger | Gather pooled rows in merge-block order (`embed_gather`/`copy_rows`; 4 consecutive rows per output token → view 4096) → `{4096,4096}` → `gelu(Exact)` → `{2304,4096}`; then the family's existing prefill-scatter pattern into text embeddings |
 
 FP32 boundaries to reproduce (qualification anchors): LN stats+affine FP32→BF16; posemb FP32 weighted
-sum rounded once to BF16 before the residual add (capy's current single-round `vision_pos_embed_add`
-is *closer to the FP64 oracle* than HF's double rounding — accept it, but set the e2e criterion to
-"same precision, different bits", not bitwise); RoPE FP32 angles/cos/sin/rotation, one BF16 rounding;
+sum rounded to BF16 **before** the residual add, which then rounds once more (two boundaries; the
+fused single-round form this note originally accepted is a different rounding form, not a free
+optimisation — it changes 8.8e-4 of the embedding on the real `val6x6` inputs and is rejected by the
+Op's cancellation fixture, so `vision_pos_embed_add` implements both boundaries); RoPE FP32
+angles/cos/sin/rotation, one BF16 rounding;
 attention FP32 scores+softmax, exact 0.125 scale; LayerScale double rounding; erf GELU with FP32
 opmath on BF16; linear FP32 accumulation with FP32 bias before the single output rounding.
 
