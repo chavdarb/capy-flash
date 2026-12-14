@@ -21,6 +21,11 @@
 // BF16(FP32 accumulator + bias)), the axial D=64 rope and the D=64 packed attention of the pinned
 // SDPA form; the composition, workspace and every other Op are qualified by this test.
 //
+// Measured state: the merged output passes the FP64 bound (1.0180e-2 vs 1.2801e-2), while 7 of the
+// 12 stages exceed the 2e-3 golden-parity gate because that gate sits inside the reference's own
+// BF16 implementation spread at attn (an FP64 host model of the golden's own layer-0 attention is
+// 1.95e-3 from it). The gate is unchanged pending the maintainer's criterion decision (plan §6).
+//
 // The artifact is not built here (tools/convert/inkling2.py with the vision component); without
 // NINFER_TEST_INKLING2_VISION_ARTIFACT the test skips (77). One CUDA device.
 

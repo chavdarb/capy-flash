@@ -158,8 +158,10 @@ agree (manifest `validation_reproduction.attention_check_synthetic` ≤ 2.4e-6 m
 0/11/22, same order as gatilin's 6.2e-6/3.1e-6/2.6e-6), so the form only matters at the BF16
 boundary this paragraph pins.
 
-The RoPE chain around this attention is dtype-pinned: **cos/sin are FP32** (`:1123` forces
-`inv_freq.to(dtype=torch.float)`, so the angle table is the FP32 table in *every* model dtype), the
+The RoPE chain around this attention is dtype-pinned: **the angle table is FP32 arithmetic over the
+model-dtype-rounded `inv_freq`** (`:1123` forces `inv_freq.to(dtype=torch.float)`; the values are the
+BF16-rounded frequencies lifted to FP32 — measured: the rounded table reproduces the committed
+cos/sin to 6e-8 while the exact FP32 table is up to 1.3e-3 away), the
 rotation `(q*cos) + rot(q)*sin` runs **in FP32** (`:1145–1154`: `.float()` at `:1150` is the single
 widening of q/k, and the products at `:1152–1153` stay FP32), and q/k return to BF16 with **one**
 rounding (`:1154`). The FP64 reference is a **precision lift of the mathematics, not an emulation of
@@ -233,10 +235,13 @@ of **2e-3 rel_l2** — the M6 semantics gate. What is measured today: eager-vs-S
 rel_l2 in the *merged output* on val6x6, and a tiny-tower reproduction put the merged separation at
 ~2.1e-3 with 1.6e-2 max_abs at layer states. Those merged figures justify why the merged accuracy
 bound alone cannot decide semantics; they are **not** evidence that the per-stage 2e-3 gate
-discriminates the variants on the real tower. That discrimination is a GPU-window measurement: the
-encoder run records every stage's margin for the pinned route, and a mutation run with FP32
-probabilities (temporary local patch) must exceed 2e-3 at the `attn` stage. Until both are recorded,
-the stage gate is the intended criterion, not a proven discriminator.
+discriminates the variants on the real tower. That discrimination was measured in the GPU window and the answer is negative for the
+FP32-probability variant: forcing FP32 probabilities gives attn 2.409e-3 against the pinned
+2.446e-3 (merged 1.0350e-2, both passing), i.e. the stage gate cannot distinguish those two forms;
+a correct implementation also cannot reach 2e-3 at `attn` at all (an FP64 host model of the
+golden's own layer-0 attention is 1.95e-3 from the golden). The semantics evidence is therefore the
+op-level three-way fixture (bit-exact to the pinned form at single-block lengths, alternative forms
+rejected) plus the merged FP64 bound; the per-stage 2e-3 criterion is under review (plan §6).
 
 ## Oracle provenance: installed vs `native_source`
 
