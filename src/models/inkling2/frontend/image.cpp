@@ -132,7 +132,11 @@ ImageFormat detect_image_format(std::span<const std::uint8_t> bytes) {
     static constexpr std::string_view kWebpTag  = "WEBP";
     if (starts_with(bytes, kPngMagic)) { return ImageFormat::Png; }
     if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8) { return ImageFormat::Jpeg; }
-    if (starts_with(bytes, kRiff) && bytes.size() >= 12 &&
+    // 16 bytes is the shortest buffer this can read: RIFF (4) + size (4) + WEBP (4) + the chunk
+    // fourcc (4). A buffer that stops inside the fourcc - a 12-byte "RIFF....WEBP" is a well-formed
+    // prefix from an untrusted base64 string - has no fourcc to read and falls through to the
+    // named refusal below.
+    if (starts_with(bytes, kRiff) && bytes.size() >= 16 &&
         std::memcmp(bytes.data() + 8, kWebpTag.data(), 4) == 0) {
         // The three container forms the codec reads: VP8 (lossy), VP8L (lossless) and VP8X
         // (extended); anything else under the WEBP tag is refused by name.

@@ -15,5 +15,6 @@ ninfer_internal_includes(ninfer_inkling2_frontend)
 # Fine Unicode categories of the o200k pre-tokenization come from utf8proc directly.
 target_include_directories(ninfer_inkling2_frontend PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(ninfer_inkling2_frontend PUBLIC ninfer_text ninfer_jinja ninfer::json)
-# The request-side image path (frontend/image.cpp) decodes through the house FFmpeg primitive.
-target_link_libraries(ninfer_inkling2_frontend PUBLIC ninfer_media_decode)
+# The request-side image path (frontend/image.cpp) decodes through the house FFmpeg primitive. It is
+# a PRIVATE dependency: image.h does not name media/decode, only image.cpp does.
+target_link_libraries(ninfer_inkling2_frontend PRIVATE ninfer_media_decode)

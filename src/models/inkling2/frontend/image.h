@@ -22,15 +22,20 @@
 //
 //   * CMYK JPEG: the decoder converts it through FFmpeg's sws, the oracle through PIL; the two are
 //     not pinned bit-equal (nor is the Qwen route). No golden covers it; it is smoke-qualified.
-//   * Alpha: the oracle composites it onto an 8-px checkerboard of 204/153 with
+//   * Alpha: both byte routes drop it identically. The oracle reads request bytes through
+//     `load_image`, whose last steps are `exif_transpose` then `convert("RGB")`
+//     (`image_utils.py:514-515`), and PIL discards alpha - and a palette PNG's tRNS index - without
+//     blending; the reused house primitive asks sws for RGB24 (`decode.cpp:294`) and its
+//     white-composite path (`decode.cpp:313-326`) runs only for video frames. The two are
+//     bit-identical (checked with transformers 5.27.1 over RGBA PNG, RGBA WebP and palette PNG with
+//     tRNS). The 8-px checkerboard of 204/153 with
 //     `((rgba * a + bg * (255 - a) + 127) // 255)` (`image_processing_inkling2.py:51, 59-70`,
-//     `tools/inkling2_vision/README.md` answer (c)). The reused house primitive drops alpha for
-//     images - `decode_image()` asks sws for RGB24 (`decode.cpp:294`), and its alpha-composite
-//     path (onto white, `decode.cpp:313-326`) runs only for video frames - so a transparency-
-//     bearing image decodes to its unblended RGB samples here. That is the decoder's pinned
-//     behavior, chosen over adding a checkerboard composite inside this model: no M0 golden covers
-//     an alpha fixture, and changing the shared decoder would move the Qwen route. A model-level
-//     alpha parity fix, if wanted, belongs to the decoder together with an alpha golden.
+//     `tools/inkling2_vision/README.md` answer (c)) is reached only when the caller hands the
+//     processor a 4-channel image or tensor - the golden-harness route, where `process_image` turns
+//     a PIL image with `has_transparency_data` into RGBA - and there a transparent region can
+//     deviate by up to the full level range (|bg - rgb| <= 255). No M0 golden covers an alpha
+//     fixture and changing the shared decoder would move the Qwen route, so the fix stays an alpha
+//     golden and a composite in the decoder, not one inside this model.
 //
 // The cap (D7). `--max-vision-tokens` is the merged-token ceiling of one item
 // (`product/vision_options.h:18`), and its Inkling 2 model value is 4096
@@ -48,8 +53,12 @@
 // the decoder returns its first frame, and `image_grid()` always yields `temporal = 1`, so no
 // input path can build a multi-frame grid. The error path an `image_grid_thw` with `t > 1` would
 // hit at the M7/M8 handoff is pinned and tested: `patch_row_count()` refuses it with "vision
-// patches come from one frame: a multi-frame grid is video" (processor.cpp), and an animated
-// container contributes only its first frame.
+// patches come from one frame: a multi-frame grid is video" (processor.cpp). An animated container
+// either contributes its base frame or contributes nothing at all: APNG decodes as a frame
+// sequence and this path takes its first frame, while FFmpeg 6.1 has no animated-WebP support - it
+// skips ANIM and ANMF and reports "image data not found" - so a VP8X/ANIM/ANMF file never reaches
+// a frame and comes back as a named InvalidMedia, pinned by
+// tests/fixtures/inkling2/images/img_animated.webp.
 //
 // The processor-config cross-check (M5 item B): the artifact stores the checkpoint's
 // `processor_config.json` verbatim (M1); nothing else validates its pixel semantics against the
@@ -62,6 +71,7 @@
 
 #include "models/inkling2/config.h"
 #include "models/inkling2/frontend/processor.h"
+#include "ninfer/types.h"
 
 #include <cstdint>
 #include <span>
@@ -100,9 +110,10 @@ enum class ImageFormat {
 
 [[nodiscard]] std::string_view image_format_name(ImageFormat format) noexcept;
 
-// The magic-bytes gate: PNG (8-byte signature), JPEG (SOI) and WebP (RIFF....WEBP with a VP8,
-// VP8L or VP8X chunk). An empty buffer or any other leading bytes are refused with an
-// ImageError(InvalidMedia) naming the supported set, before any allocation.
+// The magic-bytes gate: PNG (8-byte signature), JPEG (SOI) and WebP (RIFF....WEBP whose first
+// chunk is VP8, VP8L or VP8X - four bytes at offset 12, so 16 bytes of buffer are needed to read
+// it). An empty buffer or any other leading bytes are refused with an ImageError(InvalidMedia)
+// naming the supported set, before any allocation.
 [[nodiscard]] ImageFormat detect_image_format(std::span<const std::uint8_t> bytes);
 
 // One decoded image, owning its RGB8 bytes; `view()` borrows them for `prepare_image()`.
@@ -120,11 +131,33 @@ struct DecodedImage {
 // detect_image_format() followed by the house decode (first frame, EXIF applied, house Policy).
 // media decode budget refusals keep the BudgetExceeded kind and their decoder wording, corrupt
 // frames become InvalidMedia, both as ImageError.
+//
+// Ordering against the cap (an M7 wiring duty, not a change here): `decode_image()` runs before any
+// ceiling is checked and uses the default house Policy - 256 MiB of bytes and 64 M decoded pixels -
+// so it materializes RGB8 first: up to 64 M px = 201 MB can exist before `image_grid_within_cap()`
+// refuses the image, while an image the cap accepts is at most 6.5536 Mpx / 19.7 MB (4096 tiles of
+// 40 px, one frame). M7 must wire this decode `Policy` from the request options, as the Qwen front
+// end does (`qwen3_5/frontend/processor.cpp:897-905`), including its `inspect_image()` before
+// materializing (`:433-441`), and should bound `max_decoded_pixels` by the cap - about
+// `(tiles(max_merged_tokens) + 1)^2 * tile^2`, i.e. 6.76 Mpx at the 4096 ceiling - so the decoder
+// refuses before a payload is sized.
 [[nodiscard]] DecodedImage decode_image(std::span<const std::uint8_t> bytes);
 
 // The per-item merged-token ceiling of the Inkling 2 Vision path: the model value of
-// --max-vision-tokens, in merged (text) tokens of one image; see the cap paragraph above.
+// --max-vision-tokens, in merged (text) tokens of one image; see the cap paragraph above. The flag
+// accepts more - [kMinimumMaxVisionTokens, kMaximumMaxVisionTokens] = 64..16384 (types.h), and an
+// unset flag keeps 16384 - and this model value is the tighter of the two, because the tower's
+// linears register `P_sub` for 4 * 4096 rows. M7 passes the CONFIGURED ceiling clamped to this
+// constant: a request asking for a larger ceiling is served the model's 4096, so the only possible
+// deviation from the flag's promise is under-permission (an image the flag advertises is refused),
+// never a grid past the registered extents. M8 amends `docs/serving/options.md`, whose "resized"
+// wording does not hold for this model - oversized images are refused (D7).
 inline constexpr std::uint64_t kMaximumVisionItemMergedTokens = 4096;
+
+// The model value stays inside the --max-vision-tokens range it is one value of (the precedent is
+// the equal tie `qwen3_5/frontend/frontend.cpp:64`).
+static_assert(kMaximumVisionItemMergedTokens >= kMinimumMaxVisionTokens &&
+              kMaximumVisionItemMergedTokens <= kMaximumMaxVisionTokens);
 
 // The tile grid of one `height` x `width` image within the per-item ceiling: `image_grid()` plus
 // the D7 cap check, so the refusal happens before a payload is sized or allocated. Refusals:
@@ -140,8 +173,9 @@ prepare_image_item(const VisionConfig& config, const RgbImage& image,
                    std::uint64_t max_merged_tokens = kMaximumVisionItemMergedTokens);
 
 // The whole single-image acquisition path: detect, decode, cap, prepare. The bytes are one
-// encoded image; a multi-frame container contributes its first frame (video is D6-refused at the
-// request layer, and any t > 1 grid hits the pinned patch_row_count() refusal).
+// encoded image; an animated container contributes its base frame (APNG) or is refused by the
+// decoder as holding no frame (animated WebP, see the video paragraph). Video is D6-refused at the
+// request layer, and any t > 1 grid hits the pinned patch_row_count() refusal.
 [[nodiscard]] PreparedPatches
 prepare_encoded_image(const VisionConfig& config, std::span<const std::uint8_t> bytes,
                       std::uint64_t max_merged_tokens = kMaximumVisionItemMergedTokens);
