@@ -19,6 +19,7 @@
       "numpy": "2.5.4",
       "pillow": "13.0.0",
       "torch_threads": 4,
+      "cpu_capability": "AVX2",
       "machine": "x86_64"
     },
     "modeling_source": {
@@ -36,7 +37,7 @@
       "image_processing_identical": true
     },
     "device": "cpu, torch.set_grad_enabled(False), sdpa attention (as gatilin validation.json)",
-    "determinism": "recompute requires the same torch/transformers versions and torch_threads (CPU reductions are thread-order dependent)",
+    "determinism": "recompute requires the same torch/transformers versions, torch_threads and cpu_capability; integer/FP32-semantics files (images, pixel_values, control tables, FP32 rope/posemb) are platform-independent, BF16 stage bits additionally depend on torch's CPU SDPA kernel dispatch (this host resolves FLASH at H=16,S=145,D=64; forcing MATH changes the bits)",
     "seeds": {
       "img_small": 1000,
       "img_rect": 1001,
@@ -322,6 +323,7 @@
       "comparable": true
     },
     "attention_check_synthetic": {
+      "criterion": "informational",
       "0": {
         "explicit_vs_sdpa_max_abs_error": 2.384185791015625e-06,
         "cls_key_mass": 0.13216723501682281,
@@ -1199,6 +1201,23 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "img_small_prenorm_bf16.npz",
+      "fixture": "img_small",
+      "stage": "pre_layernorm output (the layer-0 input, CLS rows incl.)",
+      "contents": {
+        "prenorm": {
+          "shape": [
+            5,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 8611,
+      "sha256": "f72c78572258680ad43bf6ef20a58f31f7f8818d44f7b2ca8df4ee8c5abed2e6",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
       "file": "img_small_layer00_bf16.npz",
       "fixture": "img_small",
       "stage": "after vision layer 0",
@@ -1213,6 +1232,108 @@
       },
       "bytes": 8562,
       "sha256": "8cd959ee15c6ce7e4a41fa215599156d125111429e8bd682537f614e58d19ad1",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_small_layer00_ln1_bf16.npz",
+      "fixture": "img_small",
+      "stage": "layer 0 layernorm_before output",
+      "contents": {
+        "l0_ln1": {
+          "shape": [
+            5,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 8715,
+      "sha256": "1ea85f4750ac9274c85a07e5bd72d4eb6112437d01530cda4b57dfb12cc6cde9",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_small_layer00_attn_bf16.npz",
+      "fixture": "img_small",
+      "stage": "layer 0 self_attn output (post out_proj)",
+      "contents": {
+        "l0_attn": {
+          "shape": [
+            5,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 8442,
+      "sha256": "18355147b0d603de850ae9038c7f6b2fd47d80acf1b3e2d138314bd9d696f8ea",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_small_layer00_lscale1_bf16.npz",
+      "fixture": "img_small",
+      "stage": "layer 0 residual + lambda_1*attn (first layerscale add)",
+      "contents": {
+        "l0_lscale1": {
+          "shape": [
+            5,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 8605,
+      "sha256": "3a5dfc67aa920f02799feac41272f8144f403aea400897b7c6d68dfd92bef382",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_small_layer00_ln2_bf16.npz",
+      "fixture": "img_small",
+      "stage": "layer 0 layernorm_after output",
+      "contents": {
+        "l0_ln2": {
+          "shape": [
+            5,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 8536,
+      "sha256": "b9ae800fcc438ae465fb52c308d82dc46984f3f21bad338cccef012335a9d721",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_small_layer00_mlp_bf16.npz",
+      "fixture": "img_small",
+      "stage": "layer 0 mlp output (post fc2, before the second layerscale add)",
+      "contents": {
+        "l0_mlp": {
+          "shape": [
+            5,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 8459,
+      "sha256": "4d5d5b19dfa5e391072c3f4ddc15d40278e71b54b9ce41f6d06d523952783fed",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_small_layer11_bf16.npz",
+      "fixture": "img_small",
+      "stage": "after vision layer 11",
+      "contents": {
+        "layer11": {
+          "shape": [
+            5,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 8484,
+      "sha256": "5356dcb3e08d5a775376d8f28357db175e906fd72e5d8c3c4a988c65749246f1",
       "encoding": "bfloat16 bits in uint16"
     },
     {
@@ -1250,6 +1371,62 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "img_small_merger_gelu_bf16.npz",
+      "fixture": "img_small",
+      "stage": "merger act output (erf GELU, pre fc2)",
+      "contents": {
+        "gelu": {
+          "shape": [
+            1,
+            4096
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 6564,
+      "sha256": "3acfbb4a1c65ae20bfcd2d5227f5f93162ed16ad08f3adfec3729c9b8a3b01ca",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_small_rope_f32.npz",
+      "fixture": "img_small",
+      "stage": "rotary cos/sin in FP32 at the fixture's positions (identical for all 23 layers)",
+      "contents": {
+        "cos": {
+          "shape": [
+            5,
+            64
+          ],
+          "dtype": "float32"
+        },
+        "sin": {
+          "shape": [
+            5,
+            64
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 653,
+      "sha256": "ac2ccc73621ab835e59536b6f2076cbdcf617fdd5da44bbfda1ba22b4934d98c"
+    },
+    {
+      "file": "img_small_posemb_f32.npz",
+      "fixture": "img_small",
+      "stage": "FP32 posemb sum (table[idx]*weights).sum(1), BEFORE the single BF16 round + add",
+      "contents": {
+        "posemb_sum": {
+          "shape": [
+            4,
+            1024
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 11200,
+      "sha256": "12104a8ea17dfb2caf0b7a0861007f725dec94cbd8fbb61676ab4c9ef2e2699f"
+    },
+    {
       "file": "img_small_merged_bf16.npz",
       "fixture": "img_small",
       "stage": "merged [merged,2304] after 2x2 pooling + fc1/GELU/fc2",
@@ -1284,6 +1461,23 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "img_rect_prenorm_bf16.npz",
+      "fixture": "img_rect",
+      "stage": "pre_layernorm output (the layer-0 input, CLS rows incl.)",
+      "contents": {
+        "prenorm": {
+          "shape": [
+            193,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 321778,
+      "sha256": "4206ce2d6d260e5410dac2334efcb3378e9f5285ca2def0589585fb0b76ddfd6",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
       "file": "img_rect_layer00_bf16.npz",
       "fixture": "img_rect",
       "stage": "after vision layer 0",
@@ -1298,6 +1492,108 @@
       },
       "bytes": 319552,
       "sha256": "e82cbae87a5d6c11c6398c7b85973ff78c897d261f64b257d4c266d18989a12b",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_rect_layer00_ln1_bf16.npz",
+      "fixture": "img_rect",
+      "stage": "layer 0 layernorm_before output",
+      "contents": {
+        "l0_ln1": {
+          "shape": [
+            193,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 327382,
+      "sha256": "1939cdd5b111c339577dd69574b63db1dbbe82cf2cde675dfa56f11cd7a2a4de",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_rect_layer00_attn_bf16.npz",
+      "fixture": "img_rect",
+      "stage": "layer 0 self_attn output (post out_proj)",
+      "contents": {
+        "l0_attn": {
+          "shape": [
+            193,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 314994,
+      "sha256": "2c41b0864e2c2c92e093cedc1ae3938f18226ba79ef1e256f792c8f5ff973464",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_rect_layer00_lscale1_bf16.npz",
+      "fixture": "img_rect",
+      "stage": "layer 0 residual + lambda_1*attn (first layerscale add)",
+      "contents": {
+        "l0_lscale1": {
+          "shape": [
+            193,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 320926,
+      "sha256": "1cd4e50ae3410e295118025a898c0c60f11678a447a82dcc34975fb26d635b35",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_rect_layer00_ln2_bf16.npz",
+      "fixture": "img_rect",
+      "stage": "layer 0 layernorm_after output",
+      "contents": {
+        "l0_ln2": {
+          "shape": [
+            193,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 320265,
+      "sha256": "0fdb2e7319cfc8300601fb3e72fe26bc05506037ec0f183706e8ef10c67239e3",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_rect_layer00_mlp_bf16.npz",
+      "fixture": "img_rect",
+      "stage": "layer 0 mlp output (post fc2, before the second layerscale add)",
+      "contents": {
+        "l0_mlp": {
+          "shape": [
+            193,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 315833,
+      "sha256": "ebbe70a8fbfeabaaf6afd6844cbca806a0f7b14d08e2df1310e2120ad668d0bb",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_rect_layer11_bf16.npz",
+      "fixture": "img_rect",
+      "stage": "after vision layer 11",
+      "contents": {
+        "layer11": {
+          "shape": [
+            193,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 317089,
+      "sha256": "735a20a4c32099fa91b1960a427726cf524e0be1aa5f12c0d52ac8e131561459",
       "encoding": "bfloat16 bits in uint16"
     },
     {
@@ -1335,6 +1631,62 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "img_rect_merger_gelu_bf16.npz",
+      "fixture": "img_rect",
+      "stage": "merger act output (erf GELU, pre fc2)",
+      "contents": {
+        "gelu": {
+          "shape": [
+            48,
+            4096
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 301616,
+      "sha256": "994b5328f6c9e817d7e490e6b84cec05e126240b5b5a5864e0770b9fc39f41e0",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_rect_rope_f32.npz",
+      "fixture": "img_rect",
+      "stage": "rotary cos/sin in FP32 at the fixture's positions (identical for all 23 layers)",
+      "contents": {
+        "cos": {
+          "shape": [
+            193,
+            64
+          ],
+          "dtype": "float32"
+        },
+        "sin": {
+          "shape": [
+            193,
+            64
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 3942,
+      "sha256": "26e4a8d437b54ea33376b4cf7d2b8b53dc9c40522917be07d1ab71e92bc568f8"
+    },
+    {
+      "file": "img_rect_posemb_f32.npz",
+      "fixture": "img_rect",
+      "stage": "FP32 posemb sum (table[idx]*weights).sum(1), BEFORE the single BF16 round + add",
+      "contents": {
+        "posemb_sum": {
+          "shape": [
+            192,
+            1024
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 644929,
+      "sha256": "eb761c9c17e55c9a5a906a61fb3c68ee3a48f654f230d31ed8d49bfa995910b4"
+    },
+    {
       "file": "img_rect_merged_bf16.npz",
       "fixture": "img_rect",
       "stage": "merged [merged,2304] after 2x2 pooling + fc1/GELU/fc2",
@@ -1369,6 +1721,23 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "img_odd_prenorm_bf16.npz",
+      "fixture": "img_odd",
+      "stage": "pre_layernorm output (the layer-0 input, CLS rows incl.)",
+      "contents": {
+        "prenorm": {
+          "shape": [
+            33,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 54619,
+      "sha256": "b77ce928342ab8d92b4d6cb48fe025a55e2a7e392f9ddb55b459b11dc3a70386",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
       "file": "img_odd_layer00_bf16.npz",
       "fixture": "img_odd",
       "stage": "after vision layer 0",
@@ -1383,6 +1752,108 @@
       },
       "bytes": 55016,
       "sha256": "0f6ed998c430837f485f777948687071efd535fc18d995a40ccc0fbe27c5e3a6",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_odd_layer00_ln1_bf16.npz",
+      "fixture": "img_odd",
+      "stage": "layer 0 layernorm_before output",
+      "contents": {
+        "l0_ln1": {
+          "shape": [
+            33,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 55619,
+      "sha256": "7bf3e899501fea8542ba002f99e1f977057570c8a2e8966e66cb5ad6c4108308",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_odd_layer00_attn_bf16.npz",
+      "fixture": "img_odd",
+      "stage": "layer 0 self_attn output (post out_proj)",
+      "contents": {
+        "l0_attn": {
+          "shape": [
+            33,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 52830,
+      "sha256": "f51294fdf9a504e32b3b7c7df100f967e3a090efed1dc4fd4c77f9a136c4070b",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_odd_layer00_lscale1_bf16.npz",
+      "fixture": "img_odd",
+      "stage": "layer 0 residual + lambda_1*attn (first layerscale add)",
+      "contents": {
+        "l0_lscale1": {
+          "shape": [
+            33,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 54486,
+      "sha256": "e5d04841f8b472b9e9d2ce7ab1a4815d00a3fafeef71b0216b900deeab81ea34",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_odd_layer00_ln2_bf16.npz",
+      "fixture": "img_odd",
+      "stage": "layer 0 layernorm_after output",
+      "contents": {
+        "l0_ln2": {
+          "shape": [
+            33,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 54789,
+      "sha256": "72fc1cf7c079990b273eaab3d719df3261cc725dc2871834c0b576478e21a87c",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_odd_layer00_mlp_bf16.npz",
+      "fixture": "img_odd",
+      "stage": "layer 0 mlp output (post fc2, before the second layerscale add)",
+      "contents": {
+        "l0_mlp": {
+          "shape": [
+            33,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 54394,
+      "sha256": "c5b23d45711d77024916b6205c52bda46ef51f8942d14d20a49427ecd4070372",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_odd_layer11_bf16.npz",
+      "fixture": "img_odd",
+      "stage": "after vision layer 11",
+      "contents": {
+        "layer11": {
+          "shape": [
+            33,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 54866,
+      "sha256": "6143edd46fd5062c28bb10e61d93eb245370f45ae52b744a25a5324d85b6dbe0",
       "encoding": "bfloat16 bits in uint16"
     },
     {
@@ -1420,6 +1891,62 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "img_odd_merger_gelu_bf16.npz",
+      "fixture": "img_odd",
+      "stage": "merger act output (erf GELU, pre fc2)",
+      "contents": {
+        "gelu": {
+          "shape": [
+            8,
+            4096
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 51467,
+      "sha256": "269b42a149aa110b654ef9ac0312ed97d85069a73fcb9fc83eff2a832efdd0ff",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_odd_rope_f32.npz",
+      "fixture": "img_odd",
+      "stage": "rotary cos/sin in FP32 at the fixture's positions (identical for all 23 layers)",
+      "contents": {
+        "cos": {
+          "shape": [
+            33,
+            64
+          ],
+          "dtype": "float32"
+        },
+        "sin": {
+          "shape": [
+            33,
+            64
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 1657,
+      "sha256": "d43003242fa3727446a5a9f66040ab4d4c242d3a50031e012fe0ded2da1cfd58"
+    },
+    {
+      "file": "img_odd_posemb_f32.npz",
+      "fixture": "img_odd",
+      "stage": "FP32 posemb sum (table[idx]*weights).sum(1), BEFORE the single BF16 round + add",
+      "contents": {
+        "posemb_sum": {
+          "shape": [
+            32,
+            1024
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 85160,
+      "sha256": "88277c14e9c448fc9935274a22bf56866e7a8ca76630bea618d73fa9204fe90b"
+    },
+    {
       "file": "img_odd_merged_bf16.npz",
       "fixture": "img_odd",
       "stage": "merged [merged,2304] after 2x2 pooling + fc1/GELU/fc2",
@@ -1454,6 +1981,23 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "img_pair_prenorm_bf16.npz",
+      "fixture": "img_pair",
+      "stage": "pre_layernorm output (the layer-0 input, CLS rows incl.)",
+      "contents": {
+        "prenorm": {
+          "shape": [
+            30,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 48663,
+      "sha256": "7628883984e52a8d0d3d5d6b2100033c33899179d2928fb91a3954aae56f2988",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
       "file": "img_pair_layer00_bf16.npz",
       "fixture": "img_pair",
       "stage": "after vision layer 0",
@@ -1468,6 +2012,108 @@
       },
       "bytes": 50024,
       "sha256": "87ab9f375259ec361f7d2709de0cbee75cd9ad6a7771212cc79c6348a47f7640",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_pair_layer00_ln1_bf16.npz",
+      "fixture": "img_pair",
+      "stage": "layer 0 layernorm_before output",
+      "contents": {
+        "l0_ln1": {
+          "shape": [
+            30,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 49530,
+      "sha256": "12ad6c7e32573b5a7c0853372efc5f247a9ebcfdae86daf3bbf2a90c33c30a05",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_pair_layer00_attn_bf16.npz",
+      "fixture": "img_pair",
+      "stage": "layer 0 self_attn output (post out_proj)",
+      "contents": {
+        "l0_attn": {
+          "shape": [
+            30,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 49238,
+      "sha256": "045402eb385a3b31adbc0b2cb1adc161fef777cc8c844baee83de9b3e3b9e768",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_pair_layer00_lscale1_bf16.npz",
+      "fixture": "img_pair",
+      "stage": "layer 0 residual + lambda_1*attn (first layerscale add)",
+      "contents": {
+        "l0_lscale1": {
+          "shape": [
+            30,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 50165,
+      "sha256": "db69898ff0babd937a1cb30850f76089883e2bba87a0e52b8bdc27758b0dd193",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_pair_layer00_ln2_bf16.npz",
+      "fixture": "img_pair",
+      "stage": "layer 0 layernorm_after output",
+      "contents": {
+        "l0_ln2": {
+          "shape": [
+            30,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 50023,
+      "sha256": "0ab434cce96be5b683eef40a2b3f7e81209cee27121b3accb026dc8e9dfb37bd",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_pair_layer00_mlp_bf16.npz",
+      "fixture": "img_pair",
+      "stage": "layer 0 mlp output (post fc2, before the second layerscale add)",
+      "contents": {
+        "l0_mlp": {
+          "shape": [
+            30,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 49346,
+      "sha256": "c88e74d4b838bcaee81035305cd051f262c2af101eedba87dbcf130e01a1a1fc",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_pair_layer11_bf16.npz",
+      "fixture": "img_pair",
+      "stage": "after vision layer 11",
+      "contents": {
+        "layer11": {
+          "shape": [
+            30,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 49657,
+      "sha256": "edeb5139d329747f1cd03a845d2d033c4606c297f559cdf2fe1389af7e5d6886",
       "encoding": "bfloat16 bits in uint16"
     },
     {
@@ -1505,6 +2151,62 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "img_pair_merger_gelu_bf16.npz",
+      "fixture": "img_pair",
+      "stage": "merger act output (erf GELU, pre fc2)",
+      "contents": {
+        "gelu": {
+          "shape": [
+            7,
+            4096
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 44382,
+      "sha256": "24fe5a2a81cf7ec8e220731761c96c03cb9ab4084fbc9610aad3cb87979ba1c5",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "img_pair_rope_f32.npz",
+      "fixture": "img_pair",
+      "stage": "rotary cos/sin in FP32 at the fixture's positions (identical for all 23 layers)",
+      "contents": {
+        "cos": {
+          "shape": [
+            30,
+            64
+          ],
+          "dtype": "float32"
+        },
+        "sin": {
+          "shape": [
+            30,
+            64
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 1380,
+      "sha256": "c215d2ead9d95b54c8cf89674cfd7bc751e4b0540c3fc6e4f2a5a3499207dd23"
+    },
+    {
+      "file": "img_pair_posemb_f32.npz",
+      "fixture": "img_pair",
+      "stage": "FP32 posemb sum (table[idx]*weights).sum(1), BEFORE the single BF16 round + add",
+      "contents": {
+        "posemb_sum": {
+          "shape": [
+            28,
+            1024
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 92751,
+      "sha256": "5dc4aa9e3073ef939ad958ce315014cc2cdaac37ab11b8d3dc979c659b9d2d85"
+    },
+    {
       "file": "img_pair_merged_bf16.npz",
       "fixture": "img_pair",
       "stage": "merged [merged,2304] after 2x2 pooling + fc1/GELU/fc2",
@@ -1539,6 +2241,23 @@
       "encoding": "bfloat16 bits in uint16"
     },
     {
+      "file": "val6x6_prenorm_bf16.npz",
+      "fixture": "val6x6",
+      "stage": "pre_layernorm output (the layer-0 input, CLS rows incl.)",
+      "contents": {
+        "prenorm": {
+          "shape": [
+            145,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 241964,
+      "sha256": "2e97e0d4a86a669dab5c6ac1af8290e1dc5557bf2125c94e5813a727dabd34b4",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
       "file": "val6x6_layer00_bf16.npz",
       "fixture": "val6x6",
       "stage": "after vision layer 0",
@@ -1553,6 +2272,108 @@
       },
       "bytes": 240118,
       "sha256": "6802afc02408eff874cbd57e2eb9e546818dab695163c8abf891bc1fcf09d89e",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "val6x6_layer00_ln1_bf16.npz",
+      "fixture": "val6x6",
+      "stage": "layer 0 layernorm_before output",
+      "contents": {
+        "l0_ln1": {
+          "shape": [
+            145,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 246196,
+      "sha256": "5c8d0ee29134785319e9a6ff14b4507b61172c8d875569dd5e857e4057950004",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "val6x6_layer00_attn_bf16.npz",
+      "fixture": "val6x6",
+      "stage": "layer 0 self_attn output (post out_proj)",
+      "contents": {
+        "l0_attn": {
+          "shape": [
+            145,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 236725,
+      "sha256": "5cd85b54b134e1ea6e7885473cc1e9b76dc055d231bcb069577b8e7546940e2c",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "val6x6_layer00_lscale1_bf16.npz",
+      "fixture": "val6x6",
+      "stage": "layer 0 residual + lambda_1*attn (first layerscale add)",
+      "contents": {
+        "l0_lscale1": {
+          "shape": [
+            145,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 241157,
+      "sha256": "67d37201dda8407ded0056e8149a4bd31dacb95324d4b993cfde30f841887d7d",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "val6x6_layer00_ln2_bf16.npz",
+      "fixture": "val6x6",
+      "stage": "layer 0 layernorm_after output",
+      "contents": {
+        "l0_ln2": {
+          "shape": [
+            145,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 240674,
+      "sha256": "c264cb777aadcabcd3c0bf1721e617e06e17d96b7dd9d1fd265e1a30433e9c5d",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "val6x6_layer00_mlp_bf16.npz",
+      "fixture": "val6x6",
+      "stage": "layer 0 mlp output (post fc2, before the second layerscale add)",
+      "contents": {
+        "l0_mlp": {
+          "shape": [
+            145,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 237445,
+      "sha256": "bec061368d288bbe7f2c14729d837524ba6ac1168fdbbfb2166cabe60eedec33",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "val6x6_layer11_bf16.npz",
+      "fixture": "val6x6",
+      "stage": "after vision layer 11",
+      "contents": {
+        "layer11": {
+          "shape": [
+            145,
+            1024
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 238318,
+      "sha256": "24f76e4f38f364e5578478325bf267faf5ad3981ed77ff80fe52a98e5684e51f",
       "encoding": "bfloat16 bits in uint16"
     },
     {
@@ -1588,6 +2409,62 @@
       "bytes": 233713,
       "sha256": "33df7f9ca0a47ee04a781b69f6b03e67863a2abd6e1cdc3423391b055395940e",
       "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "val6x6_merger_gelu_bf16.npz",
+      "fixture": "val6x6",
+      "stage": "merger act output (erf GELU, pre fc2)",
+      "contents": {
+        "gelu": {
+          "shape": [
+            36,
+            4096
+          ],
+          "dtype": "uint16"
+        }
+      },
+      "bytes": 226275,
+      "sha256": "247f1c5a48c5daf98f024c3444e5b3ca6cfe0455c67853954ce28b7e7d0b23d6",
+      "encoding": "bfloat16 bits in uint16"
+    },
+    {
+      "file": "val6x6_rope_f32.npz",
+      "fixture": "val6x6",
+      "stage": "rotary cos/sin in FP32 at the fixture's positions (identical for all 23 layers)",
+      "contents": {
+        "cos": {
+          "shape": [
+            145,
+            64
+          ],
+          "dtype": "float32"
+        },
+        "sin": {
+          "shape": [
+            145,
+            64
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 2991,
+      "sha256": "bd2abac9d83e819eecb0b43cad0fe6aaecb4503c500195b3e126a997fd09ef72"
+    },
+    {
+      "file": "val6x6_posemb_f32.npz",
+      "fixture": "val6x6",
+      "stage": "FP32 posemb sum (table[idx]*weights).sum(1), BEFORE the single BF16 round + add",
+      "contents": {
+        "posemb_sum": {
+          "shape": [
+            144,
+            1024
+          ],
+          "dtype": "float32"
+        }
+      },
+      "bytes": 525031,
+      "sha256": "af492cb689cd3bf8863fc6a76b44bcf816ccb1d2e067b5597c5958e22be73e8b"
     },
     {
       "file": "val6x6_merged_bf16.npz",

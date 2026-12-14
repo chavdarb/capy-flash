@@ -15,10 +15,14 @@ Produces, per fixture (fixed-seed synthetic uint8 images, also committed as gold
   (``get_vision_interpolation_indices_and_weights``), rope position ids (``get_vision_position_ids``,
   patches 1-indexed, CLS rows (0,0)), ``patch_index`` and ``cu_seqlens`` exactly as ``Inkling2VisionModel.forward``
   derives them;
-  * BF16 per-stage activations captured with forward hooks: embeddings after CLS-prepend, after vision
-    layer 0, after the final layer, merger fc1 (pre-GELU), merged [merged, 2304] — plus the merged output in
-    FP32 (FP32 model, FP32 pixels) and FP64 (FP64 model, CPU FP64 matmul), the acceptance-criterion reference
-    (``rel(got) <= 1.25 * rel(bf16 vs fp64/fp32)``, notes/vision-baselines/02-freetoken.md §5);
+  * BF16 per-stage activations captured with forward hooks: embeddings after CLS-prepend, the pre_layernorm
+    output (= layer-0 input), the rotary cos/sin (FP32) and the FP32 posemb sum *before* its BF16 rounding,
+    the full layer-0 stage set (layernorm_before output, self_attn output post out_proj, the layerscale-1 add
+    ``residual + lambda_1*attn``, layernorm_after output, mlp output post fc2), the block outputs after vision
+    layers 0/11/22, merger fc1 (pre-GELU), the merger GELU output, and merged [merged, 2304] — plus the merged
+    output in FP32 (FP32 model, FP32 pixels) and FP64 (FP64 model, CPU FP64 matmul), the acceptance-criterion
+    reference (``rel(got) <= 1.25 * rel(bf16 vs fp64/fp32)``, notes/vision-baselines/02-freetoken.md §5;
+    an accuracy bound, not a semantics gate — see tools/inkling2_vision/README.md);
   * ``norm_table.npz``: the 257-input normalization enumeration (256 levels + the -1 pad) against the
     processor and against the two deviating realizations (multiply-by-RN32(2/255), unfused rescale-then-norm);
   * reproduction of gatilin ``validation.json`` end-to-end on a synthetic 6x6-grid fixture (strict load, 23
@@ -27,10 +31,13 @@ Produces, per fixture (fixed-seed synthetic uint8 images, also committed as gold
     not reproducible offline — the two ONGs are not shipped with the fixture (only their SHA-256 is), which
     ``--verify`` documents rather than hides.
 
-``--verify`` regenerates everything into a temp directory and compares the SHA-256 of every committed file
-against ``manifest.json``, exiting nonzero on any mismatch. Bit-reproducibility requires the same torch /
-transformers versions and the same ``--threads`` (recorded in the manifest header); BF16/FP32 CPU reductions
-are thread-order dependent, so verify with the recorded thread count.
+``--verify`` regenerates everything into a temp directory, compares the SHA-256 of every committed file
+against ``manifest.json`` and recomputes the manifest ``error_stats`` acceptance baseline from the
+regenerated runs, exiting nonzero on any mismatch. Reproducibility scope: integer/FP32-semantics files
+(images, ``pixel_values``, control tables, FP32 rope/posemb captures) are bit-exact on any platform; BF16
+stage bits require the recorded torch/transformers versions, ``--threads``, ``cpu_capability`` and torch's
+CPU SDPA kernel selection (all recorded in the manifest header; forcing the MATH SDPA backend changes the
+bits) and must be tolerance-checked elsewhere. Verify with the recorded thread count.
 
 Memory discipline (a 63 GB serving process may pin the host): exactly one python process; model weights are
 streamed from safetensors directly into the target dtype (never two precision copies live at once), each
@@ -173,6 +180,8 @@ def build_model(root: Path, component, dtype: torch.dtype, attn_implementation: 
     cfg = Inkling2VisionConfig(**args)
     if cfg.rope_parameters != {"rope_type": "axial", "rope_theta": 10000.0}:
         raise AssertionError(f"unexpected rope defaults: {cfg.rope_parameters}")  # theta = 10000 pinned
+    if cfg.hidden_act != "gelu":
+        raise AssertionError(f"unexpected hidden_act: {cfg.hidden_act!r} — the goldens pin the erf-GELU chain")
     cfg._attn_implementation = attn_implementation
     with torch.device("meta"):
         model = Inkling2VisionModel(cfg)
@@ -261,6 +270,8 @@ def rel_stats(a: torch.Tensor, b: torch.Tensor) -> dict:
 
 
 def pass_bf16(root: Path, component, fixtures: dict, out: Path, entries: list, log) -> tuple[dict, dict]:
+    from transformers.vision_utils import get_vision_interpolation_indices_and_weights
+
     model = build_model(root, component, torch.bfloat16)
     merged: dict[str, torch.Tensor] = {}
     log(f"bf16 pass: model {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M params, sdpa")
@@ -268,9 +279,30 @@ def pass_bf16(root: Path, component, fixtures: dict, out: Path, entries: list, l
         caps = {}
         handles = [
             model.embeddings.register_forward_hook(lambda m, i, o: caps.__setitem__("embed", o.clone())),
+            # in-forward posemb table lookup; the FP32 weighted sum is recomputed from it as a cross-check
+            model.embeddings.position_embedding.register_forward_hook(
+                lambda m, i, o: caps.__setitem__("pos_table", o.clone())
+            ),
+            model.pre_layernorm.register_forward_hook(lambda m, i, o: caps.__setitem__("prenorm", o.clone())),
+            model.rotary_emb.register_forward_hook(
+                lambda m, i, o: caps.__setitem__("rope", (o[0].clone(), o[1].clone()))
+            ),
             model.layers[0].register_forward_hook(lambda m, i, o: caps.__setitem__("layer0", o.clone())),
+            model.layers[0].layernorm_before.register_forward_hook(
+                lambda m, i, o: caps.__setitem__("l0_ln1", o.clone())
+            ),
+            model.layers[0].self_attn.register_forward_hook(lambda m, i, o: caps.__setitem__("l0_attn", o[0].clone())),
+            model.layers[0].layernorm_after.register_forward_pre_hook(
+                lambda m, i: caps.__setitem__("l0_ln2_in", i[0].clone())
+            ),
+            model.layers[0].layernorm_after.register_forward_hook(
+                lambda m, i, o: caps.__setitem__("l0_ln2", o.clone())
+            ),
+            model.layers[0].mlp.register_forward_hook(lambda m, i, o: caps.__setitem__("l0_mlp", o.clone())),
+            model.layers[11].register_forward_hook(lambda m, i, o: caps.__setitem__("layer11", o.clone())),
             model.layers[22].register_forward_hook(lambda m, i, o: caps.__setitem__("layer22", o.clone())),
             model.merger.linear_1.register_forward_hook(lambda m, i, o: caps.__setitem__("fc1", o.clone())),
+            model.merger.act.register_forward_hook(lambda m, i, o: caps.__setitem__("gelu", o.clone())),
         ]
         with torch.no_grad():
             result = model(pixel_values=fx["pixel_values"].to(torch.bfloat16), image_grid_thw=fx["grid_thw"])
@@ -279,16 +311,56 @@ def pass_bf16(root: Path, component, fixtures: dict, out: Path, entries: list, l
         if not torch.isfinite(result.last_hidden_state).all() or not torch.isfinite(result.pooler_output).all():
             raise AssertionError(f"{name}: non-finite bf16 output")
         merged[name] = result.pooler_output.clone()
+        # layerscale-1 of layer 0 is functional (`residual + lambda_1 * attn`), recomputed from the captured
+        # operands and cross-checked bit-exactly against the actual layernorm_after input (:1301)
+        lscale1 = caps["prenorm"] + model.layers[0].lambda_1 * caps["l0_attn"]
+        if not torch.equal(lscale1, caps["l0_ln2_in"]):
+            raise AssertionError(f"{name}: recomputed layer-0 layerscale-1 differs from the in-forward value")
+        caps["l0_lscale1"] = lscale1
+        # FP32 posemb sum exactly as Inkling2VisionEmbeddings.forward computes it (:1340) *before* the single
+        # BF16 rounding and add (:1341); cross-checked against the in-forward table lookup and committed taps
+        merge = model.embeddings.merge_size
+        interp_idx, interp_w = get_vision_interpolation_indices_and_weights(
+            fx["grid_thw"].cpu() * torch.tensor([1, merge, merge]),
+            num_grid_per_side=model.embeddings.grid_size,
+            mode="bilinear",
+            align_corners=False,
+            spatial_merge_size=merge,
+            kwargs=None,
+        )
+        posemb = (model.embeddings.position_embedding(interp_idx) * interp_w[:, :, None]).sum(1)
+        posemb_chk = (caps["pos_table"] * torch.from_numpy(fx["geo"]["interp_weights"])[:, :, None]).sum(1)
+        if not torch.equal(posemb, posemb_chk):
+            raise AssertionError(f"{name}: recomputed posemb sum differs from the in-forward table lookup form")
         stages = {
             "embed_bf16": ("embed", "embeddings output with CLS rows prepended"),
+            "prenorm_bf16": ("prenorm", "pre_layernorm output (the layer-0 input, CLS rows incl.)"),
             "layer00_bf16": ("layer0", "after vision layer 0"),
+            "layer00_ln1_bf16": ("l0_ln1", "layer 0 layernorm_before output"),
+            "layer00_attn_bf16": ("l0_attn", "layer 0 self_attn output (post out_proj)"),
+            "layer00_lscale1_bf16": ("l0_lscale1", "layer 0 residual + lambda_1*attn (first layerscale add)"),
+            "layer00_ln2_bf16": ("l0_ln2", "layer 0 layernorm_after output"),
+            "layer00_mlp_bf16": ("l0_mlp", "layer 0 mlp output (post fc2, before the second layerscale add)"),
+            "layer11_bf16": ("layer11", "after vision layer 11"),
             "layer22_bf16": ("layer22", "after final vision layer 22 (== last_hidden_state)"),
             "merger_fc1_bf16": ("fc1", "merger fc1 output, pre-GELU"),
+            "merger_gelu_bf16": ("gelu", "merger act output (erf GELU, pre fc2)"),
         }
         for fname, (key, stage) in stages.items():
             p = out / f"{name}_{fname}.npz"
             save_npz(p, {key: bf16_bits(caps[key])})
             entries.append(describe(p, name, stage, {"encoding": "bfloat16 bits in uint16"}))
+        cos, sin = caps["rope"]
+        p = out / f"{name}_rope_f32.npz"
+        save_npz(p, {"cos": cos.numpy(), "sin": sin.numpy()})
+        entries.append(
+            describe(p, name, "rotary cos/sin in FP32 at the fixture's positions (identical for all 23 layers)")
+        )
+        p = out / f"{name}_posemb_f32.npz"
+        save_npz(p, {"posemb_sum": posemb.numpy()})
+        entries.append(
+            describe(p, name, "FP32 posemb sum (table[idx]*weights).sum(1), BEFORE the single BF16 round + add")
+        )
         p = out / f"{name}_merged_bf16.npz"
         save_npz(p, {"merged": bf16_bits(result.pooler_output)})
         entries.append(
@@ -438,7 +510,7 @@ def pass_fp32(root: Path, component, processor, fixtures: dict, out: Path, entri
             "synthetic_pair": delta,
             "comparable": delta > 1e-5,
         },
-        "attention_check_synthetic": probe,
+        "attention_check_synthetic": {"criterion": "informational", **probe},
         "attention_check_recorded_reference": {
             "note": "same method on COCO image 000000000009.png; values are image-dependent — order of magnitude compared, not equality",
             "explicit_vs_sdpa_max_abs_error": [6.198883056640625e-06, 3.0994415283203125e-06, 2.6226043701171875e-06],
@@ -719,11 +791,17 @@ def generate(root: Path, out: Path, threads: int, log) -> None:
                 "numpy": np.__version__,
                 "pillow": __import__("PIL").__version__,
                 "torch_threads": threads,
+                "cpu_capability": torch.backends.cpu.get_cpu_capability(),
                 "machine": platform.machine(),
             },
             "modeling_source": installed_vs_native(),
             "device": "cpu, torch.set_grad_enabled(False), sdpa attention (as gatilin validation.json)",
-            "determinism": "recompute requires the same torch/transformers versions and torch_threads (CPU reductions are thread-order dependent)",
+            "determinism": (
+                "recompute requires the same torch/transformers versions, torch_threads and cpu_capability; "
+                "integer/FP32-semantics files (images, pixel_values, control tables, FP32 rope/posemb) are "
+                "platform-independent, BF16 stage bits additionally depend on torch's CPU SDPA kernel dispatch "
+                "(this host resolves FLASH at H=16,S=145,D=64; forcing MATH changes the bits)"
+            ),
             "seeds": {name: spec["seed0"] for name, spec in FIXTURES.items()} | {VAL_B["name"]: VAL_B["seed"]},
             "bf16_encoding": "bfloat16 arrays are stored as uint16 IEEE bit patterns; decode: torch.tensor(u16).view(torch.bfloat16)",
             "acceptance_criterion": "capy tower output vs FP64 reference must satisfy rel(got) <= 1.25 * rel(bf16 oracle vs reference), per notes/vision-baselines/02-freetoken.md §5.2; rel is reported both as max_abs and rel_l2 (same norm on both sides)",
@@ -758,12 +836,13 @@ def verify(root: Path, out: Path, threads: int, log) -> int:
             committed[name] = sha256_file(path)
     with tempfile.TemporaryDirectory(prefix="inkling2_golden_") as tmp:
         generate(root, Path(tmp), threads, log)
+        fresh = json.loads((Path(tmp) / "manifest.json").read_text())
         bad = []
         for name, sha in expected.items():
-            fresh = Path(tmp) / name
-            if not fresh.is_file():
+            fresh_file = Path(tmp) / name
+            if not fresh_file.is_file():
                 bad.append(f"{name}: missing on regeneration")
-            elif sha256_file(fresh) != sha:
+            elif sha256_file(fresh_file) != sha:
                 bad.append(f"{name}: regenerated file differs from manifest")
             if committed[name] is None:
                 bad.append(f"{name}: committed file missing")
@@ -772,14 +851,21 @@ def verify(root: Path, out: Path, threads: int, log) -> int:
         extra = sorted(set(p.name for p in Path(tmp).iterdir()) - set(expected) - {"manifest.json"})
         if extra:
             bad.append(f"unexpected regenerated files: {extra}")
-        missing = sorted(set(p.name for p in out.iterdir()) - set(expected) - {"manifest.json"})
+        # the committed directory may carry auxiliary build artifacts next to the goldens (e.g. the embedded
+        # golden header generated by embed_golden_header.py); only golden .npz files are checked here
+        missing = sorted(set(p.name for p in out.iterdir() if p.suffix == ".npz") - set(expected) - {"manifest.json"})
         if missing:
             bad.append(f"unexpected committed files: {missing}")
+        if fresh["error_stats"] != manifest["error_stats"]:
+            bad.append("error_stats: recomputed acceptance baseline differs from the committed manifest")
     if bad:
         for line in bad:
             log(f"VERIFY FAIL {line}")
         return 1
-    log(f"VERIFY OK: all {len(expected)} golden files match the manifest and reproduce bit-exactly")
+    log(
+        f"VERIFY OK: all {len(expected)} golden files match the manifest and reproduce bit-exactly; "
+        "error_stats recomputed from the regenerated runs match the committed acceptance baseline"
+    )
     return 0
 
 

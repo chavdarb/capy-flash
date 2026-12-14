@@ -15,7 +15,8 @@ at commit `32f7207b19236bdcbdb69d424a654cd202bd06a8` (422 BF16 `model.visual.*` 
 OMP_NUM_THREADS=4 python tools/inkling2_vision/golden.py \
     --fixture-dir /data/models/inkling-2-mini-vision-encoder --out tests/fixtures/inkling2_vision
 
-# verify: regenerate into a temp dir and SHA-256-compare every committed file against manifest.json
+# verify: regenerate into a temp dir, SHA-256-compare every committed file against manifest.json,
+# and recompute the manifest error_stats acceptance baseline from the regenerated runs
 OMP_NUM_THREADS=4 python tools/inkling2_vision/golden.py ... --verify   # nonzero exit on any mismatch
 
 # the C++ test header: embed the table/payload/norm arrays of these fixtures for
@@ -26,11 +27,18 @@ python3 tools/inkling2_vision/embed_golden_header.py \
     > tests/fixtures/inkling2_vision/inkling2_vision_golden.h
 ```
 
-Bit-reproducibility requires the versions recorded in the manifest header (`transformers` 5.27.1,
-torch 2.15.0+cpu, numpy 2.5.4, pillow 13.0.0) and the recorded `torch_threads` (4) — CPU matmul
-reductions are thread-order dependent. The npz entries are deterministic bytes (fixed zip timestamps,
-fixed entry order), so the files themselves hash stably. Every committed file is under 1000 KiB
-(largest: `val6x6_merged_f64.npz`, 828 KiB); the tool fails loudly instead of writing an oversized file.
+Reproducibility comes in two scopes. The **control-table scope** — raw images, processor `pixel_values`
+(FP32 and BF16), all host control tables (`*_tables.npz`), and the FP32 rope/posemb captures — has
+integer/FP32 semantics and is **bit-exact on any platform and torch build**. The **BF16 activation scope**
+(all `*_bf16` stage files) is **bit-exact only on the exact build recorded in the manifest header**
+(`transformers` 5.27.1, torch 2.15.0+cpu, numpy 2.5.4, pillow 13.0.0, `torch_threads` 4, `cpu_capability`
+AVX2) and must be **tolerance-checked** elsewhere: BF16 stage bits depend on torch's selected CPU SDPA
+kernel — this host resolves FLASH at H=16,S=145,D=64, and forcing the MATH backend gives different bits.
+The recorded `torch_threads` is a safety pin, not an observed constraint on the matmuls: they were observed
+bit-identical at 1/2/4/8 threads on this host (CPU reductions are thread-order dependent in general, so
+`--verify` reproduces at the recorded count). The npz entries are deterministic bytes (fixed zip timestamps,
+fixed entry order), so the files themselves hash stably. Every committed file is under 1000 KiB (largest:
+`img_rect_merged_f64.npz`, 848,097 B = 828.2 KiB); the tool fails loudly instead of writing an oversized file.
 BF16 tensors are stored as `uint16` IEEE bit patterns (numpy has no bf16); decode with
 `torch.tensor(u16).view(torch.bfloat16)`.
 
@@ -48,10 +56,19 @@ Fixtures (fixed-seed uniform RGB noise, also committed as raw `uint8`):
 36×2304 pooler); `val6x6_b` is an FP32 control image on the same grid for the "different image changes
 the output" invariant. Per fixture: `*_image.npz` (raw bytes), `*_pixels.npz` (processor FP32
 `pixel_values`, its BF16 model-input form, `image_grid_thw`), `*_tables.npz` (host control tables:
-posemb 4-tap indices/weights, rope position ids incl. CLS rows, `patch_index`, `cu_seqlens`),
-`*_embed_bf16` / `*_layer00_bf16` / `*_layer22_bf16` / `*_merger_fc1_bf16` / `*_merged_bf16`
-(BF16 stages, forward-hook captured), `*_merged_f32` / `*_merged_f64` (reference runs in FP32/FP64
-models). All line citations below are transformers 5.27.1.
+posemb 4-tap indices/weights, rope position ids incl. CLS rows, `patch_index`, `cu_seqlens`), and
+BF16 forward-hook captured stages — `*_embed_bf16` (embeddings output, CLS rows prepended),
+`*_prenorm_bf16` (`pre_layernorm` output = the layer-0 input), `*_rope_f32.npz` (rotary cos/sin in FP32,
+`[seq,64]`, at the fixture's positions — identical for all 23 layers), `*_posemb_f32.npz` (the FP32 posemb
+sum `(table[idx]*w).sum(1)` *before* its single BF16 rounding and add), the layer-0 stage set
+`*_layer00_ln1_bf16` (`layernorm_before` output), `*_layer00_attn_bf16` (`self_attn` output post
+`out_proj`), `*_layer00_lscale1_bf16` (`residual + lambda_1*attn`, the first rounded layerscale add),
+`*_layer00_ln2_bf16` (`layernorm_after` output), `*_layer00_mlp_bf16` (`mlp` output post fc2, before the
+second layerscale add), the block outputs `*_layer00_bf16` / `*_layer11_bf16` / `*_layer22_bf16`, the
+merger stages `*_merger_fc1_bf16` (pre-GELU) and `*_merger_gelu_bf16` (erf-GELU output, pre fc2), and
+`*_merged_bf16` (== fc2 output); `*_merged_f32` / `*_merged_f64` (reference runs in FP32/FP64 models).
+Every fixture carries the full stage set, `val6x6` included — it is the fixture the stage-level semantics
+gate (acceptance section) runs on. All line citations below are transformers 5.27.1.
 
 ## Answers to the plan's open questions (§4 items 1–3)
 
@@ -94,7 +111,8 @@ So `--resize none` is not a mode: it is the only policy, and padding is part of 
 `pixel_values.to(self.dtype)` (`:1687`) — this is the first BF16 rounding of pixels; the patch Linear
 then runs in BF16. `Inkling2VisionEmbeddings.forward` (`:1319–1347`): tiles are split
 `reshape(-1, merge, patch, merge, patch, C).transpose(2, 3)` and flattened into `patch_embedding`
-(a `nn.Linear` on 12288 inputs, `:1327–1328`); the posemb sum `(table[idx] * w[:, :, None]).sum(1)`
+(a `nn.Linear` on 1200 inputs = `num_channels*patch_size² = 3*20²`, `:1327–1328` — not 12288, which is
+another family's 32-px number); the posemb sum `(table[idx] * w[:, :, None]).sum(1)`
 runs in **FP32** (BF16 table rows × FP32 weights, `:1340`), is rounded **once** and added to the BF16
 patch embeddings (`:1341`); the CLS vector is `bf16(class_embedding + cls_position_embedding)` (one BF16
 add, `:1344`); the sequence is built by `cls.repeat(P+n_images)` and scattering patches to
@@ -134,6 +152,17 @@ rel_l2 7.8e-3 — 76% of the whole bf16-vs-fp64 budget. capy must implement the 
 softmax-vs-SDPA check (manifest `validation_reproduction.attention_check_synthetic`) agrees with SDPA
 to ≤ 2.4e-6 max abs at layers 0/11/22, same order as gatilin's recorded 6.2e-6/3.1e-6/2.6e-6.
 
+The RoPE chain around this attention is dtype-pinned: **cos/sin are FP32** (`:1123` forces
+`inv_freq.to(dtype=torch.float)`, so the angle table is the FP32 table in *every* model dtype), the
+rotation `(q*cos) + rot(q)*sin` runs **in FP32** (`:1145–1154`: `.float()` at `:1150` is the single
+widening of q/k, and the products at `:1152–1153` stay FP32), and q/k return to BF16 with **one**
+rounding (`:1154`). The FP64 reference is a **precision lift of the mathematics, not an emulation of
+this FP32 table pipeline**: `:1123` keeps its rope table bit-identical to the BF16 run's FP32 table
+(verified: FP64-model cos/sin equal the FP32-model cos/sin bit for bit) and `:1150` keeps the rotation
+itself in FP32 even in the FP64 model, so the whole fp32-vs-fp64 merged gap (≤ 7e-7 rel_l2, manifest
+`error_stats`) is the lifted matmul/softmax/LayerNorm arithmetic elsewhere — the angles contribute at
+FP32 precision in both runs.
+
 ## Normalization bit-exactness (`norm_table.npz`)
 
 Enumeration of all 257 norm inputs (uint8 levels 0–255 + the −1 pad, run through the actual
@@ -143,8 +172,11 @@ notes/vision-baselines/02-freetoken.md §2.7):
 - processor FP32 output is **bit-exact for 257/257 inputs** (0 disagreements); the one BF16 round
   agrees for all 257; all 257 BF16 values are distinct; pad → FP32 `-1.0078431`, BF16 `-1.0078125`.
 - `v*RN32(2/255) - 1` (TensorFold form, notes 03 §2) deviates in **FP32 at 207 levels (48–254)** and
-  flips the BF16 round at exactly **level 127** (−0.0039215… vs −0.0039215…, different RN32 inputs).
-  A capy int8/`2/255` kernel must keep the fused `(v-127.5)*(1/127.5)`-form rounding or document this.
+  flips the BF16 round at exactly **level 127**: the fused form's FP32 input `−0.003921568859368563`
+  rounds to BF16 `0xbb81` = `−0.003936767578125`, while `v*RN32(2/255)−1` gives the FP32 value
+  `−0.0039215087890625` — exactly the midpoint between `0xbb80` (−0.00390625) and `0xbb81` — which
+  ties-to-even rounds down to `0xbb80`. A capy int8/`2/255` kernel must keep the fused
+  `(v-127.5)*(1/127.5)`-form rounding or document this.
 - unfused `(v/255 − 0.5)/0.5` (FreeToken-style two-step, notes 02) deviates in FP32 at 128 levels but
   never after the BF16 round — harmless for BF16 goldens, visible in FP32 references.
 
@@ -181,6 +213,21 @@ Merged [merged,2304] outputs; FP64 model in FP64 is the mathematical oracle, FP3
 A capy tower implementation passes M0–M6 numerics when its own rel(got vs FP64) stays at or below the
 1.25× column (criterion of notes/vision-baselines/02-freetoken.md §5.2: the same-precision
 sum-order/platform budget, `rel(got) ≤ 1.25 · rel(bf16 oracle vs reference)`).
+
+**This is an accuracy bound, not a semantics gate.** Wrong attention semantics (eager's BF16-rounded
+probs) adds ~7.8e-3 rel_l2 on its own (§g, manifest `attention_backend_sensitivity_bf16_val6x6`);
+combined in quadrature with the ~1.02e-2 oracle noise that is ~1.288e-2 — only 0.6% above the 1.25×
+bound — and the eager path passes outright whenever the two errors partially cancel. A merged-output
+accuracy check therefore cannot decide attention semantics.
+
+**Attention/block semantics are gated at stage level instead:** capy's per-stage outputs are compared
+against the stage goldens (`*_prenorm_bf16`, the `*_layer00_*` stage set, `*_layer11_bf16`,
+`*_layer22_bf16`, `*_merger_fc1/gelu_bf16`, `*_rope_f32`, `*_posemb_f32`) on `val6x6` at a recorded
+tolerance of **2e-3 rel_l2** — the M6 semantics gate. Measured separations on the real tower:
+eager-vs-SDPA 7.8e-3 rel_l2 merged (4× above the gate). A reviewer reproduction with tiny random
+towers measured the eager-vs-SDPA separation at ~2.1e-3 rel (merged) / 1.6e-2 max_abs (layer states) —
+same order as the gate on merged, far above it at stage level — so the gate sits well below the
+real-tower eager/SDPA separation and detects wrong semantics where the merged accuracy bound cannot.
 
 ## Oracle provenance: installed vs `native_source`
 
