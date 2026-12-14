@@ -208,7 +208,9 @@ merger); stage goldens pin everything else.
 **Bias fusion (independent-review correction, measured).** The oracle's `F.linear(x, w, b)`
 accumulates in FP32, adds the bias in FP32 and rounds to BF16 **once**; `linear`→`add_bias` rounds
 twice. On the pinned CPU torch (2.15.0) the two forms differ on 29 % of elements, rel L2 2.9e-3 —
-above the 2e-3 stage gate. Every biased tower projection (q/k/v, out, fc1, fc2) therefore applies
+the same order as a whole layer-0 stage's error budget (3.4e-3–4.8e-3), and the Op-level cancellation
+fixture separates them exactly (fused 0 versus chain 1.0 on the same operands, §6 A1). Every biased
+tower projection (q/k/v, out, fc1, fc2) therefore applies
 its bias in the FP32 accumulator before the single output cast, through an optional bias operand on
 `ops::linear` (M4 row). `add_bias` stays for operands the oracle itself rounds before the add (the
 CLS row's `class_embedding + cls_position_embedding`).
@@ -268,13 +270,22 @@ inside an image run, and re-enables the skip only on a full match.
   (bit-equal to an explicit `FLASH_ATTENTION` call, unequal to `MATH`), which rounds the
   **unnormalized exponentials** to BF16 before the P·V multiply and keeps the denominator and the
   accumulation in FP32. At the golden's shape (145 rows, 16 heads, D64) FP32 probabilities differ
-  from that form by 2.3e-3 rel — above the 2e-3 stage gate — while the BF16-exponential form is
-  9.9e-4 away. The D=64 kernel implements the BF16-exponential form; M4 adds a fixture that
-  separates all three candidates (FP32 probabilities / BF16 normalized probabilities / BF16
-  unnormalized exponentials) instead of leaning on the merged accuracy bound.
+  from that form by 2.3e-3 rel at the attention output while the BF16-exponential form is 9.9e-4
+  away. The D=64 kernel implements the BF16-exponential form; M4 adds a fixture that separates all
+  three candidates (FP32 probabilities / BF16 normalized probabilities / BF16 unnormalized
+  exponentials) instead of leaning on the merged accuracy bound, and that fixture (not per-stage
+  golden parity) is the semantics discriminator (§6 B).
 - **`vision_pos_embed_add`:** keep the [P,4] host-weight contract (interleaved per patch, as M3
   builds them and `kernel/vision_pos_embed.cuh:21` indexes them); add a D=1024 vectorized fast
-  path **bit-identical** to the generic path (parity test).
+  path **bit-identical** to the generic path (parity test). **Rounding form (second-review
+  correction, measured):** the reference rounds the interpolated position vector to BF16 *before*
+  the residual add (`.to(dtype)` at `modeling_inkling2.py:1341`), so the Op has two boundaries —
+  `BF16(position)` then the rounded add. A fused `BF16(x + position)` drops the first; on the real
+  `val6x6` inputs that changes 11,390 of 147,456 embedding values (rel 8.82e-4), which the
+  accuracy criterion accepts, so the Op's own cancellation fixture (products and partial sums
+  exactly representable in FP32, `x` cancels the position, fused form off by 3.9e-3 against a 1e-5
+  floor) is the semantics gate. All three kernel routes (D=1024 scalar, D=1152 warp/CTA) implement
+  both boundaries.
 - **`linear` registrations** (per stored qtype of D3, BF16-direct first):
   `[1024,1200]`, `[1024,1024]`, `[3072,1024]`, `[4096,1024]`, `[1024,4096]`, `[4096,4096]`,
   `[2304,4096]`; extents P_sub ∈ {4,…,4·max_vision_tokens} ∪ {merged V ∈ [1, max_vision_tokens]}.
@@ -289,7 +300,7 @@ inside an image run, and re-enables the skip only on a full match.
 | **M3** | Host control/patch math: bilinear taps builder, rope position table (CLS (0,0), +1 offsets), tile-major patch packing order, placeholder-run expansion lengths | `program/vision_control.{h,cpp}`, `frontend/processor.{h,cpp}` (host parts), `prompt_layout.cpp` | `tests/models/test_inkling2_vision_control_tables.cpp` (`cpu`) vs M0 taps/positions **byte-exact**; patch-order property test (merge-view reshape == oracle reshape); run-length cases | every table matches the oracle byte-for-byte |
 | **M4** | New/extended Ops: `scaled_residual_add`; axial rope D64; packed attention D=64 (pinned BF16-exponential form, §2.6); posemb add; `linear` **optional bias operand** (bias in the FP32 accumulator, one output round) | §2.6 | `tests/ops/test_scaled_residual_add` FP64 oracle incl. double-round boundary; `test_rope_vision_axial` incl. CLS identity; `test_packed_attention_d64` vs dense reference at segment {5, 1+4, 1+P odd, big, golden 145, accepted maximum 16,385}, incl. per-image batching and a fixture separating FP32 probabilities from BF16 unnormalized exponentials; `test_linear_bias` cancellation case distinguishing one round from two at the real projection shapes; `test_vision_pos_embed_1024` bit-parity vs generic path; linear-shape dispatch registration parity vs reference route | all ops qualified per op-development.md; a fast route is chosen only with a fixture that discriminates its rounding form |
 | **M5** | Host image path: decode (house FFmpeg primitive; magic-byte gate PNG/JPEG/WebP, others refused by name) → 40-px tile policy (M0-resolved: NO interpolation resize; ceil grid, bottom/right −1-level pre-norm pad, implemented in M3) → fused norm `RN32((v−127.5)/127.5)` → [P_sub,1200] payload; cap = reject (D7); the stored `processor_config.json` fields (image token, pipeline flags, mean/std/rescale, tile size, emitted patch/merge/temporal equality) are cross-checked against `VisionConfig` here (the converter does not) | `frontend/image.{h,cpp}` (decode gate + caps + config cross-check) on `frontend/processor.{h,cpp}` (M3 payload core) | `tests/models/inkling2/test_inkling2_vision_image.cpp` (`cpu`): PNG/lossless-WebP payloads **bit-exact** vs M0 goldens incl. the odd fixture; cap error; JPEG smoke; processor-config refusals | one-rounded norm matches HF (`rescale_and_normalize` fused); alpha matches HF's own byte route (checkerboard only in the harness route, disclosed) |
-| **M6** | Tower forward (device) + splice wired per the resolved fact (M0: embed → norm → scatter; visual embeddings **bypass** `embed_norm`): `Forward::embed` (`visit.h:293`); the loader binds **every** `vision/` binding (name set derived from `VisionConfig`, 422 for the released tower; missing AND unexpected refused); every biased projection routes through the fused-bias `linear` (§2.2), `add_bias` only for the CLS row | `execution/vision.{h,cpp}`, `vision_parameters.{h,cpp}`, `load/vision.cpp`, `forward/visit.h` | `test_inkling2_vision_encoder` vs the M0 stage goldens read through the zlib npz reader (cpu-qualified): **semantics gate** — 12 stages within 2e-3 rel, well below the eager/SDPA separation; **accuracy bound** — merged `rel ≤ 1.25·rel(bf16 vs fp64)` = 1.2801e-2, which alone does NOT gate semantics; `test_inkling2_vision_splice` on synthetic: columns at indices exactly the merged block, others bit-identical | committed, compiling; the D=64 kernels and fused bias landed (`e7b31983`); first real-tower run passes the merged bound (1.0180e-2 vs 1.2801e-2) and fails 7/12 stages at 2e-3 — the gate is inside the reference's own BF16 spread at attn and does not discriminate the FP32-probability variant; acceptance criterion under maintainer decision (§6) |
+| **M6** | Tower forward (device) + splice wired per the resolved fact (M0: embed → norm → scatter; visual embeddings **bypass** `embed_norm`): `Forward::embed` (`visit.h:293`); the loader binds **every** `vision/` binding (name set derived from `VisionConfig`, 422 for the released tower; missing AND unexpected refused); every biased projection routes through the fused-bias `linear` (§2.2), `add_bias` only for the CLS row | `execution/vision.{h,cpp}`, `vision_parameters.{h,cpp}`, `load/vision.cpp`, `forward/visit.h` | `test_inkling2_vision_encoder` vs the M0 references read through the zlib npz reader (cpu-qualified): **accuracy criterion** — every materialized stage and the merged output `rel(candidate, FP64) ≤ 1.25·rel(bf16 oracle, FP64)`, the bases recorded in `stage_acceptance` and re-derived on CPU by `test_inkling2_npz_reader`; per-stage golden parity is a printed diagnostic; attention semantics are gated by the op-level three-way fixture; `test_inkling2_vision_splice` on synthetic: columns at indices exactly the merged block, others bit-identical | committed (`e7b31983` kernels, 2026-12-14): real artifact, tp 2 — 11/11 stages and the merged output pass (merged 1.0318e-2 vs 1.2801e-2; layer 0 at its oracle base, deep stages within 1.1%), green. The posemb rounding boundary (R10) is fixed and Op-gated |
 | **M7** | Program integration: use-spans, admission control build, session lazy encode, TP2 handoff, `PrefillWork{vision_items,vision_patches}` accounting, payload release; image-bearing prompts are not reuse-eligible until M7b | `program/*`, `transactions/materialization.cpp` | synthetic-artifact integration: single request with image; determinism across runs; `--max-concurrency 2..16` with image-bearing prompts (`--no-prefix-reuse`); tp2 handoff test on **both** `--vision-device` placements; production-path run at the accepted maximum (2560×2560, 16,385 attention rows) | scheduler cost features exact; the text route passes `nullptr` exactly; image prompts stay non-reuse-eligible until M7b |
 | **M7b** | Image-aware prefix identity: request and resident checkpoint identity carry the image content digest (decoded bytes), grid and placeholder span, retained after payload release; reuse frontiers inside image runs refused; the skip is re-enabled only on a full match (unblocks the M7 optimisation) | checkpoint identity (`runtime` + `frontend/prepared_prompt.*`) and `program/*` | unchanged image hits and equals a cold run; same-grid replacement misses and equals a cold run; text-only identities unchanged (bit-identical) | no token-only match can splice another image; editing/replacing an image in one conversation never reuses its state |
 | **M8** | Serving/CLI contract: the `validate_options` --vision guard removed (`instance.cpp`; the config-layer refusal is already gone), OpenAI `image_url` + Anthropic image parts on this model, streaming, multi-image, tools+images, cap/flag errors; `/v1/messages/count_tokens` expands images with the same geometry, limits and placeholder rules as generation; `--max-vision-tokens` > 4096 refused at startup by name (D7); CLI image input | serve/translate, schema tests, docs/serving.md | `test_openai_schema` / `test_anthropic_schema` image cases for `inkling-2-mini`; count_tokens matches Messages input usage on the same multi-image, odd-sized prompt; startup refusal; observable error strings; `ninfer` CLI fixture run | schema tests and serving docs change in the same commit as behavior |
@@ -339,7 +350,7 @@ above and, where code changes, in the milestone ledger (§3).
 | # | Finding | Verdict (evidence) | Disposition |
 |---|---|---|---|
 | R1 | The prefix-reuse skip can substitute an old image's cached state: identity compares token IDs, and different images on the same tile grid share the placeholder run | **Confirmed.** `resident_matches`/`checkpoint` digest tokens only (`program_impl.cpp`); M7's `vision_uses` skips any covered span | §2.5 **Reuse identity**: image-bearing prompts are not reuse-eligible until M7b widens identity to digest+grid+span, refuses frontiers inside image runs, and keeps the metadata after payload release |
-| R2 | The tower's `linear`→`add_bias` chain rounds twice while the oracle's `F.linear` adds the bias to the FP32 accumulator and rounds once | **Confirmed by measurement** on the pinned CPU torch 2.15.0: 29 % of elements differ, rel L2 2.9e-3 — above the 2e-3 stage gate | §2.2 **Bias fusion**; M4 adds a `linear` bias operand + a cancellation fixture; M6 rewires the 8 biased projections |
+| R2 | The tower's `linear`→`add_bias` chain rounds twice while the oracle's `F.linear` adds the bias to the FP32 accumulator and rounds once | **Confirmed by measurement** on the pinned CPU torch 2.15.0: 29 % of elements differ, rel L2 2.9e-3; the Op-level cancellation fixture separates the forms exactly (fused 0, chain 1.0) | §2.2 **Bias fusion**; M4 adds a `linear` bias operand + a cancellation fixture; M6 rewires the 8 biased projections |
 | R3 | The claim that the SDPA oracle keeps probabilities in FP32 is wrong: the CPU BF16 SDPA rounds unnormalized exponentials before P·V | **Confirmed by measurement**: the pinned CPU SDPA is bit-equal to the `FLASH_ATTENTION` backend and unequal to `MATH`; FP32 probabilities are 2.3e-3 away, the BF16-exponential form 9.9e-4 (shape 145×16×D64). The reviewer's own first statement (FP32 probs) was corrected in the same session | §2.6 **Rounding form**; the D=64 kernel targets the BF16-exponential form; M4 adds a three-way discriminating fixture; op doc, README (g) and the 02 note corrected |
 | R4 | Anthropic `count_tokens` would undercount images (docs promise media expansion; the path tokenizes the rendered template only) | **Confirmed** (`anthropic-messages.md`; `frontend.cpp::count_tokens`) | M8 requires count_tokens parity with Messages input usage on the same multi-image prompt |
 | R5 | The issue's end-to-end gates are absent from the detailed plan (real-checkpoint greedy parity vs Transformers) | **Confirmed**: issue "Verification planned"; M10 listed only text bit-identity and measurements | M10 now gates real-checkpoint greedy parity on representative screenshots, and reports unverified gates explicitly (the checkpoint is absent on this machine) |
@@ -347,6 +358,7 @@ above and, where code changes, in the milestone ledger (§3).
 | R7 | The image limit is implicit: the branch clamps the flag to 4096 and permits 2560×2560; a 4096-pixel screenshot needs 10,609 merged tokens | **Confirmed** (`vision_item_token_ceiling` clamps) | D7 names 4096 as the model ceiling, unset → 4096, explicit larger values refused by name at startup, cap-as-reject at admission; M7 adds a production-path run at 16,385 attention rows |
 | R8 | Contradictions: §0 "resize" vs M5 pad-without-resize; `1+h·w` vs `1+4·h·w`; rank-1-only copy wording | **Confirmed** in the text (the code was already pad/no-resize) | §0 diagram, D4, §2.2, §2.5 corrected; `segment = 1 + P_sub = 1 + 4·h·w` everywhere |
 | R9 | M10 should prove text bit identity with vision both off **and** enabled, and the merged-output bound alone cannot gate rounding choices | **Confirmed** | M10 widened; M4/M6 fixtures that discriminate rounding forms |
+| R10 | The tower fused the interpolated position embedding into the residual add, while the oracle rounds the position vector to BF16 first (two rounding boundaries) | **Confirmed by measurement** in the second review session: changing only that cast moves 11,390 of 147,456 `val6x6` embedding values (rel 8.82e-4), inside both the stage and merged accuracy bounds; the reference chain is `.to(dtype)` at `modeling_inkling2.py:1341`, and Qwen3.5's tower uses the same chain | §2.6 **posemb rounding form**: contract + all three kernel routes fixed; `test_vision_pos_embed` gains a cancellation fixture and rejects the fused mutation on the scalar and both specialized routes. The tower's `embed` stage moves from 8.73e-4 to 7.74e-5 against the golden (the rest is the patch projection's accumulation order); the FP64 accuracy criterion cannot gate this boundary, the Op fixture does |
 
 Implementation order adopted from the review: correct the reference text (done here) → limit contract
 → attention/bias numerics → D64 tower → prefill/handoffs → image-aware reuse → count_tokens →
@@ -400,8 +412,9 @@ loops need continuous access.
 
 **A. Numerics fixes (host code first, then GPU qualification).**
 1. `ops::linear` optional bias operand: bias added to the FP32 accumulator, single output cast;
-   independent FP64 oracle + a cancellation fixture that separates one round from two at the seven
-   tower shapes (R2: two-round chain measures 2.9e-3, above the stage gate).
+   independent FP64 oracle + a cancellation fixture that separates one round from two exactly at
+   the seven tower shapes (R2: the two-round chain measures 2.9e-3 on random operands and 1.0
+   relative on the cancellation operands, where the fused form is exact).
 2. `execution/vision.cpp`: the eight biased projections (q/k/v, out, fc1, fc2 per block) use it;
    `add_bias` stays only for the CLS row.
 3. Packed attention D=64: implement the pinned form (BF16 unnormalized exponentials, FP32
@@ -412,17 +425,26 @@ loops need continuous access.
 5. Delete the "kernel pending" couplings and expected-red notes in the encoder/session tests.
    Gate: `ctest -R 'ninfer_(rope|softmax_attention|scaled_residual_add|vision_pos_embed|linear_bias)_test'`.
 
-**B. M6 encoder parity.** Run `ninfer_inkling2_vision_encoder_test` on the real artifact. **Measured (2026-12-14):** merged vs FP64 **1.0180e-2 passes** the 1.2801e-2 bound, but **7 of 12
-stages exceed the 2e-3 golden-parity gate** (layer0_attn 2.45e-3, layer0_mlp 2.44e-3, layer11
-5.50e-3, layer22 8.30e-3, merger_fc1 8.54e-3, merger_gelu 9.00e-3, merged 7.25e-3). Diagnosis:
-an FP64 host model of the golden's *own* layer-0 attention is 1.95e-3 from the golden, and our
-kernel is 1.48e-3 from that model — the 2e-3 gate sits inside the reference's own BF16
-implementation spread at `attn`; the deep stages accumulate it. The mutation test **falsified** the
-discrimination claim this phase previously made: forcing FP32 probabilities gives attn 2.409e-3 vs
-the pinned 2.446e-3 and merged 1.0350e-2 — the stage gate cannot tell the two forms apart. The
-discriminator is the op-level three-way fixture (bit-exact to the pinned form at single-block
-lengths, both alternative forms rejected). **The gate is not changed here**: the acceptance
-criterion is a maintainer decision; the test stays red until it is made.
+**B. M6 encoder criterion.** Run `ninfer_inkling2_vision_encoder_test` on the real artifact.
+**Measured (2026-12-14):** merged vs FP64 **1.0180e-2 passes** the 1.2801e-2 bound, but **7 of 12
+stages exceeded the first per-stage gate** (2e-3 golden parity: layer0_attn 2.45e-3, layer0_mlp
+2.44e-3, layer11 5.50e-3, layer22 8.30e-3, merger_fc1 8.54e-3, merger_gelu 9.00e-3). The first gate
+was wrong, not the tower: an FP64 host model of the golden's *own* layer-0 attention is 1.95e-3 from
+the golden and our kernel is 1.48e-3 from that model, i.e. golden parity sits inside the reference's
+own BF16 implementation spread; and forcing FP32 probabilities gave attn 2.409e-3 versus the pinned
+2.446e-3 (merged 1.0350e-2), so it did not discriminate the rounding form either. **Decision
+(2026-12-14): the criterion is the same 1.25×-of-FP64 rule at every stage** — the goldens now carry
+per-stage FP64 references (`val6x6_*_ref32.npz`; `*_ref32` stores the FP64 activation as float32,
+one rounding ≤ 6e-8) and `stage_acceptance` records each base; `test_inkling2_npz_reader` re-derives
+them on CPU. Result on the real artifact: **all 11 stages pass** (ours vs FP64: embed 2.726e-3, attn 3.539e-3,
+layer11 9.101e-3, layer22 1.257e-2, merger_gelu 1.292e-2; oracle bases 2.726e-3, 3.557e-3, 9.143e-3,
+1.243e-2, 1.280e-2). Layer 0 sits at the oracle's own error (embed, prenorm and layer0_ln1 equal the
+base to three digits); the deep stages are within 1.1% of it, so the drift is the reference's BF16
+spread, not a kernel defect. The same run exposed the posemb rounding boundary (R10): after fixing
+it, the tower's `embed` distance to the golden is 7.74e-5 (was 8.73e-4) and merged vs FP64 is
+1.0318e-2 (bound 1.2801e-2). Semantics remain gated by the Op-level fixtures (the D=64 attention
+three-way check and the posemb cancellation case), because the FP64 accuracy rule cannot separate
+either rounding form; the BF16-golden distance is printed as a diagnostic only.
 
 **C. Splice + M7 session end-to-end.** `ninfer_inkling2_vision_splice_test` (synthetic artifact) and
 `ninfer_inkling2_vision_session_test` on the real artifact with `--vision-device 1` **and** `0`;

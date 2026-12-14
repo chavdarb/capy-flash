@@ -23,6 +23,12 @@ Produces, per fixture (fixed-seed synthetic uint8 images, also committed as gold
     output in FP32 (FP32 model, FP32 pixels) and FP64 (FP64 model, CPU FP64 matmul), the acceptance-criterion
     reference (``rel(got) <= 1.25 * rel(bf16 vs fp64/fp32)``, notes/vision-baselines/02-freetoken.md §5;
     an accuracy bound, not a semantics gate — see tools/inkling2_vision/README.md);
+  * the same 11 hooked stage points on val6x6 from the FP64 model (``*_ref32.npz``), stored as float32
+    because a [145, 1024] float64 activation exceeds the per-file commit cap; the FP64 value is rounded
+    once on write (<= 6e-8 relative, four orders below the ~1e-3 quantities the criterion compares). The
+    manifest's ``stage_acceptance`` records the oracle's own bf16-vs-FP64 rel L2 at each stage and its 1.25x
+    bound, so the tower is gated per stage against exact arithmetic instead of against the oracle's own
+    BF16 implementation spread;
   * ``norm_table.npz``: the 257-input normalization enumeration (256 levels + the -1 pad) against the
     processor and against the two deviating realizations (multiply-by-RN32(2/255), unfused rescale-then-norm);
   * reproduction of gatilin ``validation.json`` end-to-end on a synthetic 6x6-grid fixture (strict load, 23
@@ -269,40 +275,61 @@ def rel_stats(a: torch.Tensor, b: torch.Tensor) -> dict:
     return {"max_abs": float(d.max()), "rel_l2": float(d.norm() / b.double().norm())}
 
 
-def pass_bf16(root: Path, component, fixtures: dict, out: Path, entries: list, log) -> tuple[dict, dict]:
+# The hooked stage points both passes capture: golden file key -> (capture key, stage). They are the
+# materialized stages the tower test compares. lscale1 (layer 0's first LayerScale add) is recomputed
+# from captured operands in the BF16 pass rather than hooked, so it has no FP64 reference file.
+STAGES = {
+    "embed_bf16": ("embed", "embeddings output with CLS rows prepended"),
+    "prenorm_bf16": ("prenorm", "pre_layernorm output (the layer-0 input, CLS rows incl.)"),
+    "layer00_bf16": ("layer0", "after vision layer 0"),
+    "layer00_ln1_bf16": ("l0_ln1", "layer 0 layernorm_before output"),
+    "layer00_attn_bf16": ("l0_attn", "layer 0 self_attn output (post out_proj)"),
+    "layer00_ln2_bf16": ("l0_ln2", "layer 0 layernorm_after output"),
+    "layer00_mlp_bf16": ("l0_mlp", "layer 0 mlp output (post fc2, before the second layerscale add)"),
+    "layer11_bf16": ("layer11", "after vision layer 11"),
+    "layer22_bf16": ("layer22", "after final vision layer 22 (== last_hidden_state)"),
+    "merger_fc1_bf16": ("fc1", "merger fc1 output, pre-GELU"),
+    "merger_gelu_bf16": ("gelu", "merger act output (erf GELU, pre fc2)"),
+}
+
+
+def register_stage_hooks(model, caps: dict) -> list:
+    """Forward hooks for STAGES, shared by the BF16 and FP64 passes so both capture the same points."""
+    return [
+        model.embeddings.register_forward_hook(lambda m, i, o: caps.__setitem__("embed", o.clone())),
+        model.pre_layernorm.register_forward_hook(lambda m, i, o: caps.__setitem__("prenorm", o.clone())),
+        model.layers[0].register_forward_hook(lambda m, i, o: caps.__setitem__("layer0", o.clone())),
+        model.layers[0].layernorm_before.register_forward_hook(lambda m, i, o: caps.__setitem__("l0_ln1", o.clone())),
+        model.layers[0].self_attn.register_forward_hook(lambda m, i, o: caps.__setitem__("l0_attn", o[0].clone())),
+        model.layers[0].layernorm_after.register_forward_hook(lambda m, i, o: caps.__setitem__("l0_ln2", o.clone())),
+        model.layers[0].mlp.register_forward_hook(lambda m, i, o: caps.__setitem__("l0_mlp", o.clone())),
+        model.layers[11].register_forward_hook(lambda m, i, o: caps.__setitem__("layer11", o.clone())),
+        model.layers[22].register_forward_hook(lambda m, i, o: caps.__setitem__("layer22", o.clone())),
+        model.merger.linear_1.register_forward_hook(lambda m, i, o: caps.__setitem__("fc1", o.clone())),
+        model.merger.act.register_forward_hook(lambda m, i, o: caps.__setitem__("gelu", o.clone())),
+    ]
+
+
+def pass_bf16(root: Path, component, fixtures: dict, out: Path, entries: list, log) -> tuple[dict, dict, dict]:
     from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
     model = build_model(root, component, torch.bfloat16)
     merged: dict[str, torch.Tensor] = {}
+    stage_tensors: dict[str, torch.Tensor] = {}
     log(f"bf16 pass: model {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M params, sdpa")
     for name, fx in fixtures.items():
         caps = {}
-        handles = [
-            model.embeddings.register_forward_hook(lambda m, i, o: caps.__setitem__("embed", o.clone())),
+        handles = register_stage_hooks(model, caps) + [
             # in-forward posemb table lookup; the FP32 weighted sum is recomputed from it as a cross-check
             model.embeddings.position_embedding.register_forward_hook(
                 lambda m, i, o: caps.__setitem__("pos_table", o.clone())
             ),
-            model.pre_layernorm.register_forward_hook(lambda m, i, o: caps.__setitem__("prenorm", o.clone())),
             model.rotary_emb.register_forward_hook(
                 lambda m, i, o: caps.__setitem__("rope", (o[0].clone(), o[1].clone()))
             ),
-            model.layers[0].register_forward_hook(lambda m, i, o: caps.__setitem__("layer0", o.clone())),
-            model.layers[0].layernorm_before.register_forward_hook(
-                lambda m, i, o: caps.__setitem__("l0_ln1", o.clone())
-            ),
-            model.layers[0].self_attn.register_forward_hook(lambda m, i, o: caps.__setitem__("l0_attn", o[0].clone())),
             model.layers[0].layernorm_after.register_forward_pre_hook(
                 lambda m, i: caps.__setitem__("l0_ln2_in", i[0].clone())
             ),
-            model.layers[0].layernorm_after.register_forward_hook(
-                lambda m, i, o: caps.__setitem__("l0_ln2", o.clone())
-            ),
-            model.layers[0].mlp.register_forward_hook(lambda m, i, o: caps.__setitem__("l0_mlp", o.clone())),
-            model.layers[11].register_forward_hook(lambda m, i, o: caps.__setitem__("layer11", o.clone())),
-            model.layers[22].register_forward_hook(lambda m, i, o: caps.__setitem__("layer22", o.clone())),
-            model.merger.linear_1.register_forward_hook(lambda m, i, o: caps.__setitem__("fc1", o.clone())),
-            model.merger.act.register_forward_hook(lambda m, i, o: caps.__setitem__("gelu", o.clone())),
         ]
         with torch.no_grad():
             result = model(pixel_values=fx["pixel_values"].to(torch.bfloat16), image_grid_thw=fx["grid_thw"])
@@ -332,20 +359,8 @@ def pass_bf16(root: Path, component, fixtures: dict, out: Path, entries: list, l
         posemb_chk = (caps["pos_table"] * torch.from_numpy(fx["geo"]["interp_weights"])[:, :, None]).sum(1)
         if not torch.equal(posemb, posemb_chk):
             raise AssertionError(f"{name}: recomputed posemb sum differs from the in-forward table lookup form")
-        stages = {
-            "embed_bf16": ("embed", "embeddings output with CLS rows prepended"),
-            "prenorm_bf16": ("prenorm", "pre_layernorm output (the layer-0 input, CLS rows incl.)"),
-            "layer00_bf16": ("layer0", "after vision layer 0"),
-            "layer00_ln1_bf16": ("l0_ln1", "layer 0 layernorm_before output"),
-            "layer00_attn_bf16": ("l0_attn", "layer 0 self_attn output (post out_proj)"),
-            "layer00_lscale1_bf16": ("l0_lscale1", "layer 0 residual + lambda_1*attn (first layerscale add)"),
-            "layer00_ln2_bf16": ("l0_ln2", "layer 0 layernorm_after output"),
-            "layer00_mlp_bf16": ("l0_mlp", "layer 0 mlp output (post fc2, before the second layerscale add)"),
-            "layer11_bf16": ("layer11", "after vision layer 11"),
-            "layer22_bf16": ("layer22", "after final vision layer 22 (== last_hidden_state)"),
-            "merger_fc1_bf16": ("fc1", "merger fc1 output, pre-GELU"),
-            "merger_gelu_bf16": ("gelu", "merger act output (erf GELU, pre fc2)"),
-        }
+        stages = dict(STAGES)
+        stages["layer00_lscale1_bf16"] = ("l0_lscale1", "layer 0 residual + lambda_1*attn (first layerscale add)")
         for fname, (key, stage) in stages.items():
             p = out / f"{name}_{fname}.npz"
             save_npz(p, {key: bf16_bits(caps[key])})
@@ -371,6 +386,8 @@ def pass_bf16(root: Path, component, fixtures: dict, out: Path, entries: list, l
                 {"encoding": "bfloat16 bits in uint16"},
             )
         )
+        if name == "val6x6":
+            stage_tensors.update({key: caps[key].clone() for key, _ in STAGES.values()})
         del result
         gc.collect()
         log(f"  {name}: seq {fx['geo']['seq']} (CLS incl.), merged {fx['geo']['merged']} — bf16 stages written")
@@ -390,7 +407,7 @@ def pass_bf16(root: Path, component, fixtures: dict, out: Path, entries: list, l
     log(
         f"  eager-vs-sdpa bf16 merged val6x6: max_abs {backend_diff['max_abs']:.3e} rel_l2 {backend_diff['rel_l2']:.3e}"
     )
-    return merged, backend_diff
+    return merged, backend_diff, stage_tensors
 
 
 def attention_probe(model, pixel_values: torch.Tensor, grid_thw: torch.Tensor, cu: np.ndarray) -> dict:
@@ -528,24 +545,49 @@ def pass_fp32(root: Path, component, processor, fixtures: dict, out: Path, entri
     return merged, validation
 
 
-def pass_fp64(root: Path, component, fixtures: dict, out: Path, entries: list, log) -> dict:
+def pass_fp64(
+    root: Path, component, fixtures: dict, out: Path, entries: list, log, stage_bf16: dict
+) -> tuple[dict, dict]:
     model = build_model(root, component, torch.float64)
     merged: dict[str, torch.Tensor] = {}
+    stage_errors: dict[str, dict] = {}
     for name, fx in fixtures.items():
+        caps = {}
+        # the same hook points the BF16 pass captures, so the reference is a per-stage accuracy oracle
+        handles = register_stage_hooks(model, caps) if name == "val6x6" else []
         with torch.no_grad():
             pooler = model(
                 pixel_values=fx["pixel_values"].to(torch.float64), image_grid_thw=fx["grid_thw"]
             ).pooler_output
+        for h in handles:
+            h.remove()
         merged[name] = pooler.clone()
         p = out / f"{name}_merged_f64.npz"
         save_npz(p, {"merged": pooler.numpy()})
         entries.append(describe(p, name, "FP64 acceptance-criterion reference merged output (FP64 model, CPU matmul)"))
+        if name == "val6x6":
+            stage_errors[name] = {}
+            for fname, (key, stage) in STAGES.items():
+                ref = caps[key]
+                # float32 storage: one rounding of the FP64 activation, keeping every file under the
+                # commit cap; the perturbation (<= 6e-8 relative) is negligible for the 1e-3 criterion
+                p = out / f"{name}_{fname}_ref32.npz"
+                save_npz(p, {key: ref.float().numpy()})
+                entries.append(
+                    describe(
+                        p,
+                        name,
+                        f"{stage} — FP64 reference for the per-stage accuracy criterion",
+                        {"encoding": "float32 (FP64 model value rounded once on write)"},
+                    )
+                )
+                stage_errors[name][fname] = rel_stats(stage_bf16[key], ref)
         del pooler
         gc.collect()
-        log(f"  {name}: fp64 merged written")
+        log(f"  {name}: fp64 merged written" + (" + 11 stage references" if name == "val6x6" else ""))
     del model
     gc.collect()
-    return merged
+    return merged, stage_errors
 
 
 # -------------------------------------------------------------------------------------------- norm table
@@ -754,9 +796,9 @@ def generate(root: Path, out: Path, threads: int, log) -> None:
         fixtures[name] = {"images": images, "pixel_values": pixel_values, "grid_thw": grid, "geo": geo}
         log(f"{name}: tiles {geo['tiles']}, P_sub {geo['p_sub']}, seq {geo['seq']} (CLS incl.), merged {geo['merged']}")
 
-    merged_bf, backend_diff = pass_bf16(root, component, fixtures, out, entries, log)
+    merged_bf, backend_diff, stage_bf16 = pass_bf16(root, component, fixtures, out, entries, log)
     merged_f32, validation = pass_fp32(root, component, processor, fixtures, out, entries, log)
-    merged_f64 = pass_fp64(root, component, fixtures, out, entries, log)
+    merged_f64, stage_errors = pass_fp64(root, component, fixtures, out, entries, log, stage_bf16)
 
     error_stats = {}
     for name in FIXTURES:
@@ -769,6 +811,9 @@ def generate(root: Path, out: Path, threads: int, log) -> None:
             f"  {name}: bf16-vs-fp64 rel_l2 {error_stats[name]['bf16_vs_fp64']['rel_l2']:.4e} "
             f"(criterion base, 1.25x = {1.25 * error_stats[name]['bf16_vs_fp64']['rel_l2']:.4e})"
         )
+
+    for fname, stats in stage_errors["val6x6"].items():
+        log(f"  stage {fname:<16} bf16-vs-fp64 rel_l2 {stats['rel_l2']:.3e} (1.25x = {1.25 * stats['rel_l2']:.3e})")
 
     manifest = {
         "header": {
@@ -804,7 +849,7 @@ def generate(root: Path, out: Path, threads: int, log) -> None:
             ),
             "seeds": {name: spec["seed0"] for name, spec in FIXTURES.items()} | {VAL_B["name"]: VAL_B["seed"]},
             "bf16_encoding": "bfloat16 arrays are stored as uint16 IEEE bit patterns; decode: torch.tensor(u16).view(torch.bfloat16)",
-            "acceptance_criterion": "capy tower output vs FP64 reference must satisfy rel(got) <= 1.25 * rel(bf16 oracle vs reference), per notes/vision-baselines/02-freetoken.md §5.2; rel is reported both as max_abs and rel_l2 (same norm on both sides)",
+            "acceptance_criterion": "capy tower output vs FP64 reference must satisfy rel(got) <= 1.25 * rel(bf16 oracle vs reference), per notes/vision-baselines/02-freetoken.md §5.2; rel is reported both as max_abs and rel_l2 (same norm on both sides). Applied per stage on val6x6 through stage_acceptance: the candidate's materialized stage vs the FP64 reference must satisfy the same 1.25x rule with the oracle's own bf16-vs-FP64 error at that stage as the base",
         },
         "norm_table": norm,
         "validation_reproduction": validation,
@@ -818,6 +863,17 @@ def generate(root: Path, out: Path, threads: int, log) -> None:
             for name, fx in fixtures.items()
         },
         "error_stats": error_stats,
+        "stage_acceptance": {
+            "fixture": "val6x6",
+            "criterion": "per-stage rel_l2(candidate, FP64 reference) <= 1.25 * rel_l2(bf16 oracle, FP64 reference); the reference arrays are the *_ref32.npz files, stored as float32 (one rounding of the FP64 value, <= 6e-8 relative), while the recorded bases are computed from the FP64 tensors before that storage rounding",
+            "stages": {
+                fname: {
+                    "bf16_vs_fp64": stats,
+                    "criterion_rel_l2": 1.25 * stats["rel_l2"],
+                }
+                for fname, stats in stage_errors["val6x6"].items()
+            },
+        },
         "files": entries,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

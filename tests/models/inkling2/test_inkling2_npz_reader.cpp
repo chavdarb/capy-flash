@@ -126,6 +126,12 @@ double bf16_at(const NpyArray& array, std::size_t index) {
     return double(value);
 }
 
+double f32_at(const NpyArray& array, std::size_t index) {
+    float value;
+    std::memcpy(&value, array.bytes.data() + index * 4, sizeof(value));
+    return double(value);
+}
+
 // ------------------------------------------------------------------ manifest
 
 std::string fixture_dir() {
@@ -311,6 +317,55 @@ void check_fp64_oracle(const Json& manifest) {
     }
 }
 
+// The per-stage FP64 references (val6x6_<stage>_ref32.npz): every stored float32 array must be the
+// single member of its file, match its BF16 golden's shape, and reproduce the manifest's recorded
+// bf16-vs-FP64 rel L2 within 1e-6 absolute (the arrays are the FP64 activation rounded once to
+// float32 on write, <= 6e-8 relative, so the recorded exact-FP64 statistic cannot be reproduced
+// bit-for-bit from them). The recorded criterion must be exactly 1.25x that base.
+void check_stage_references(const Json& manifest) {
+    const char* const keys[] = {"embed_bf16",       "prenorm_bf16",      "layer00_bf16",
+                                "layer00_ln1_bf16", "layer00_attn_bf16", "layer00_ln2_bf16",
+                                "layer00_mlp_bf16", "layer11_bf16",      "layer22_bf16",
+                                "merger_fc1_bf16",  "merger_gelu_bf16"};
+    const auto& stages       = manifest["stage_acceptance"]["stages"];
+    int checked              = 0;
+    for (const char* key : keys) {
+        const std::string name(key);
+        const NpzFile golden_file = read_npz(fixture_dir() + "val6x6_" + name + ".npz");
+        const NpzFile ref_file    = read_npz(fixture_dir() + "val6x6_" + name + "_ref32.npz");
+        if (golden_file.arrays.size() != 1 || ref_file.arrays.size() != 1) {
+            fail(name + ": the stage golden or its FP64 reference has more than one member");
+            continue;
+        }
+        const auto& golden = golden_file.arrays.front();
+        const auto& ref    = ref_file.arrays.front();
+        if (ref.dtype != NpyDtype::F32 || ref.shape != golden.shape || ref.name != golden.name) {
+            fail(name + ": the FP64 reference is not a float32 copy of its golden's shape");
+            continue;
+        }
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < golden.elements(); ++i) {
+            const double reference = f32_at(ref, i);
+            if (!std::isfinite(reference)) { fail(name + ": the FP64 reference is non-finite"); }
+            const double d = bf16_at(golden, i) - reference;
+            num += d * d;
+            den += reference * reference;
+        }
+        const double rel_l2   = std::sqrt(num) / std::sqrt(den);
+        const double recorded = stages[name]["bf16_vs_fp64"]["rel_l2"].get<double>();
+        const double bound    = stages[name]["criterion_rel_l2"].get<double>();
+        if (std::abs(rel_l2 - recorded) > 1e-6) {
+            fail(name + ": the recorded base is not the statistic its reference file carries (" +
+                 std::to_string(rel_l2) + " vs " + std::to_string(recorded) + ")");
+        }
+        if (std::abs(bound - 1.25 * recorded) > 1e-12 * bound) {
+            fail(name + ": the recorded criterion is not 1.25x the recorded base");
+        }
+        ++checked;
+    }
+    std::printf("val6x6 stages: %d FP64 references reproduce their recorded bases\n", checked);
+}
+
 // ------------------------------------------------------------------ refusals
 
 // A one-member ZIP built by hand (method 0, no data descriptor): the reader must parse the npy
@@ -462,7 +517,7 @@ int main() {
         return 77;
     }
     const Json manifest = Json::parse(manifest_stream);
-    if (manifest["files"].size() != 103) {
+    if (manifest["files"].size() != 114) {
         fail("manifest.json records " + std::to_string(manifest["files"].size()) + " files");
     }
     if (manifest_entry(manifest, "norm_table.npz") == nullptr) { return 1; }
@@ -470,6 +525,7 @@ int main() {
     check_all_fixtures(manifest);
     check_against_embedded_header();
     check_fp64_oracle(manifest);
+    check_stage_references(manifest);
     check_refusals();
 
     if (failures == 0) {

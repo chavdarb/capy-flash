@@ -15,29 +15,33 @@ questions). The detailed architecture, code structure, APIs and test-gated steps
 [`notes/vision-baselines/`](notes/vision-baselines/). Per `AGENTS.md` these are temporary plans for
 active work: keep them current, remove them when the work is completed or abandoned.
 
-Status: **implementation branch.** Committed: M0 goldens (`tools/inkling2_vision`, 103 fixtures
+Status: **implementation branch.** Committed: M0 goldens (`tools/inkling2_vision`, 114 fixtures
 with per-stage coverage, `--verify` bit-exact incl. recomputed acceptance stats), M1 converter +
 synthetic tower (120-pass convert suite; stored config = the 13-member contract), M2 config parse
 (16×64 geometry pinned; Engine guard still closed), M3 host control tables + patchify payload +
 placeholder runs (CPU test byte-exact vs goldens), M5 image path (decode gate PNG/JPEG/WebP, D7
 cap-as-reject, processor-config cross-check; PNG/WebP payloads bit-exact vs goldens incl. the odd
 fixture), M6 tower forward + name-complete loader binding + splice hook (encoder stage-parity and
-splice tests registered behind artifact env gates, 77-skip; a zlib npz reader qualifies all 103
+splice tests registered behind artifact env gates, 77-skip; a zlib npz reader qualifies all 114
 goldens on cpu), M7 program integration (session + admission + prefill splice wiring, both TP2
 handoffs, a generated `NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT`; committed `7298e163`+`7b84e5d6`,
 CPU-verified 88/88; review found C1/C2/C3 — C1 fixed in `be0e23ad`, C2/C3/I1/I5 fixed in
 `a14ba330` and verified on the GPU incl. the session test on the real artifact at both tp2
 placements), D=64 rope/packed attention + fused-bias linear (`e7b31983`; first real-tower parity:
-merged bound passes 1.0180e-2, 7/12 stages fail 2e-3 — the gate is inside the reference's own
-BF16 spread at attn and does not discriminate the FP32-prob variant; criterion decision pending)
-and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
+merged bound passed 1.0180e-2, 7/12 stages failed the original 2e-3 golden-parity gate, which sits
+inside the reference's own BF16 spread at attn and does not discriminate the FP32-prob variant — the
+criterion was then re-based on per-stage FP64 references: 11/11 stages pass and the tower test is
+green) and M4 ops routes. A second review session found one real semantic defect — the tower fused
+the interpolated position embedding into the residual add while the oracle rounds it to BF16 first
+(R10 in plan §5) — fixed in the Op contract and all three kernel routes, with a cancellation fixture
+that rejects the fused form; the tower's `embed` distance to the golden drops 8.73e-4 → 7.74e-5 (`scaled_residual_add` complete; rope and packed attention register the
 D=64 profiles with named kernel-pending throws) plus their qualification suites; each step was
 reviewed by a separate reviewer (all Critical/Important findings fixed). An **independent review**
 (2026-12-14) of the plan against the issue and the code raised two release blockers now reconciled in
 plan §5: (a) image-aware prefix identity (token-only identity can splice another image's cached
 state; image-bearing prompts are not reuse-eligible until M7b) and (b) two numerics corrections —
-fused bias in the FP32 accumulator (`linear`→`add_bias` rounds twice; measured 2.9e-3, above the
-stage gate) and the pinned SDPA rounding form (the golden's CPU flash backend rounds unnormalized
+fused bias in the FP32 accumulator (`linear`→`add_bias` rounds twice; measured 2.9e-3, and the
+Op-level cancellation fixture separates the forms exactly) and the pinned SDPA rounding form (the golden's CPU flash backend rounds unnormalized
 exponentials to BF16; measured 2.3e-3 from FP32 probabilities). Remaining: the two D=64 kernels, the
 two numerics fixes, M7b identity, M8 serving (incl. `count_tokens`), M9 docs, and every GPU
 qualification in the deferred window. The Issue is not filed; per `CONTRIBUTING.md` the direction
@@ -96,14 +100,18 @@ ninfer_gpu_memory`); one model and one tower at a time; one uninterrupted block.
    cast) + cancellation fixture; tower rewire; D=64 packed attention to the pinned BF16-exponential
    form; D=64 axial rope kernel; delete the "kernel pending" couplings. Gates: rope /
    softmax_attention / scaled_residual_add / vision_pos_embed / linear_bias suites. *In flight.*
-2. **M6 encoder parity** on the real artifact: 12 stages ≤ 2e-3 rel, merged ≤ 1.2801e-2; record
-   per-stage numbers (embed and attn are the sensitive stages).
-   *Landed:* the session test runs on the real artifact at both tp2 placements (encode executes),
-   and the encoder parity ran: merged 1.0180e-2 passes, 7/12 stages exceed 2e-3. The 2e-3
-   golden-parity gate is below the reference's own BF16 spread at attn (a FP64 host model of the
-   golden is 1.95e-3 from it) and does not distinguish FP32 probabilities from the pinned form
-   (2.409e-3 vs 2.446e-3); the op three-way fixture is the discriminator. **Criterion decision
-   pending** (FP64 per-stage references vs a narrower gate). Residual
+2. **M6 encoder parity** on the real artifact: every materialized stage and the merged output
+   `rel(candidate, FP64) ≤ 1.25·rel(bf16 oracle, FP64)`, with the bases in the manifest's
+   `stage_acceptance` (re-derived on CPU from the committed `val6x6_*_ref32.npz` by
+   `test_inkling2_npz_reader`).
+   *Landed and green:* the session test runs on the real artifact at both tp2 placements, and the
+   encoder test passes all 11 stages plus the merged bound (1.0318e-2 vs 1.2801e-2) after the posemb
+   boundary fix. Layer 0 is at the oracle's own bf16-vs-fp64 error (embed 2.726e-3 = base, attn
+   3.539e-3 vs 3.557e-3) and the deep stages are within 1.1% of theirs (layer22 1.257e-2 vs
+   1.243e-2; merger_gelu 1.292e-2 vs 1.280e-2). The original 2e-3 golden-parity gate
+   was rejected by measurement (it sits inside the reference's own BF16 spread and does not
+   discriminate FP32 probabilities: 2.409e-3 vs 2.446e-3); the op three-way fixture carries the
+   attention semantics. Residual
    risks: tp1 with the real 20.97 GB artifact aborts on cudaMalloc (tp1 is for artifacts that fit;
    the synthetic artifact is the tp1 fixture); a splice payload of arbitrary extreme BF16 values
    can trap the synthetic model's MoE kernels (pre-existing value sensitivity; the test now uses

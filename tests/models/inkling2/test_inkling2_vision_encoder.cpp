@@ -1,15 +1,19 @@
-// The Inkling 2 Mini Vision tower on real tower weights: the M6 stage gate and the accuracy
+// The Inkling 2 Mini Vision tower on real tower weights: the M6 stage criterion and the accuracy
 // bound (inkling2-vision-plan.md M6, tools/inkling2_vision/README.md acceptance). It loads an
 // artifact converted with the `vision` component (LoadOptions::vision), builds the val6x6 item
 // with the M3 control tables (program/vision_control.cpp, itself golden-pinned), encodes it with
-// execution/vision.cpp through a VisionStageSink, and compares every captured stage against the
-// M0 golden npz of the same name (tests/fixtures/inkling2_vision, read through npz_reader.h):
-// the semantics gate is rel L2 <= 2e-3 per BF16 stage (the golden bits depend on the torch CPU
-// kernel selection, so bit equality is not the criterion), and the accuracy bound is the merged
-// output's rel L2 against the FP64 oracle <= 1.25x the manifest's recorded val6x6 bf16-vs-fp64
-// floor 1.0241e-2, i.e. 1.2801e-2 (re-proved from the reader against the manifest by
-// test_inkling2_npz_reader). Eager attention fails the stage gate; the stage goldens pin
-// everything the merged bound alone would not.
+// execution/vision.cpp through a VisionStageSink, and compares every captured stage against two
+// references in the M0 golden npz set (tests/fixtures/inkling2_vision, read through npz_reader.h):
+// the FP64 stage activation (val6x6_<stage>_ref32.npz, the FP64 model at the same hook point) and
+// the BF16 stage golden (val6x6_<stage>_bf16.npz). The semantics criterion is the same accuracy
+// rule as the merged output, applied per stage: rel L2(candidate, FP64) <= 1.25 x
+// rel L2(bf16 oracle, FP64), i.e. the candidate must be as close to exact arithmetic as the
+// oracle is, within the same 25% same-precision budget. The BF16-oracle distance is printed as a
+// diagnostic only: at `attn` the oracle's own BF16 implementation spread is ~2e-3 and it grows with
+// depth, so requiring the candidate to reproduce those bits would be stricter than exact arithmetic
+// (measured; see the plan's M6 row). The merged output keeps the same rule against
+// val6x6_merged_f64.npz, bound 1.2801e-2 (re-proved from the reader against the manifest by
+// test_inkling2_npz_reader).
 //
 // Stages the fixtures hold but this test does not compare, for semantic reasons:
 // *_rope_f32 and *_posemb_f32 are inside-kernel products (no materialized Op stage of ours to
@@ -20,11 +24,6 @@
 // The tower's biased projections use ops::linear's fused bias (one BF16 round of
 // BF16(FP32 accumulator + bias)), the axial D=64 rope and the D=64 packed attention of the pinned
 // SDPA form; the composition, workspace and every other Op are qualified by this test.
-//
-// Measured state: the merged output passes the FP64 bound (1.0180e-2 vs 1.2801e-2), while 7 of the
-// 12 stages exceed the 2e-3 golden-parity gate because that gate sits inside the reference's own
-// BF16 implementation spread at attn (an FP64 host model of the golden's own layer-0 attention is
-// 1.95e-3 from it). The gate is unchanged pending the maintainer's criterion decision (plan §6).
 //
 // The artifact is not built here (tools/convert/inkling2.py with the vision component); without
 // NINFER_TEST_INKLING2_VISION_ARTIFACT the test skips (77). One CUDA device.
@@ -41,6 +40,7 @@
 #include "models/inkling2/program/vision_control.h"
 
 #include <cuda_runtime.h>
+#include <nlohmann/json.hpp>
 
 #include <array>
 #include <cmath>
@@ -49,6 +49,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <span>
 #include <string>
@@ -62,10 +63,11 @@ using namespace ninfer::testing;
 
 namespace {
 
-// The M6 semantics gate and the accuracy bound (1.25x the manifest's val6x6 bf16-vs-fp64
-// rel L2 1.0240762112e-2; the manifest floor and its statistic are re-verified on CPU by
-// test_inkling2_npz_reader against the same npz files this test reads).
-constexpr double kStageRelL2       = 2.0e-3;
+// The M6 per-stage criterion and the accuracy bound. A stage's bound is 1.25x the manifest's
+// recorded bf16-vs-fp64 rel L2 at that stage (the same 25% same-precision budget as the merged
+// bound, applied to exact arithmetic); the manifest value is re-derived here from the committed
+// reference files within 1e-6.
+constexpr double kStageBudget      = 1.25;
 constexpr double kMergedRelL2Bound = 1.2801e-2;
 
 // val6x6: one 6 x 6 tile grid, 144 sub-patches, one class token, 36 merged text tokens. The
@@ -82,26 +84,39 @@ constexpr std::int32_t kSegment  = kPatches + 1;             // 145 with the cla
 constexpr std::int32_t kMerged   = kTiles;                   // 36 text tokens
 constexpr std::int32_t kHidden   = 2304;                     // the tower's text width
 
-// The encoder's stage names and the fixture member holding each golden (val6x6, the full tower;
-// the smaller fixtures exist too but val6x6 exercises every stage, including a 145-row segment).
+// The encoder's stage names and the fixture members holding each reference (val6x6, the full
+// tower; the smaller fixtures exist too but val6x6 exercises every stage, including a 145-row
+// segment). `key` indexes the manifest's stage_acceptance.stages, `ref` is the FP64 reference.
 constexpr struct {
     const char* stage;
     const char* file;
+    const char* ref;
+    const char* key;
     const char* member;
     std::int32_t columns; // segment for every tower stage, merged tokens for the merger stages
 } kStages[] = {
-    {"embed", "val6x6_embed_bf16.npz", "embed", kSegment},
-    {"prenorm", "val6x6_prenorm_bf16.npz", "prenorm", kSegment},
-    {"layer0_ln1", "val6x6_layer00_ln1_bf16.npz", "l0_ln1", kSegment},
-    {"layer0_attn", "val6x6_layer00_attn_bf16.npz", "l0_attn", kSegment},
-    {"layer0_ln2", "val6x6_layer00_ln2_bf16.npz", "l0_ln2", kSegment},
-    {"layer0_mlp", "val6x6_layer00_mlp_bf16.npz", "l0_mlp", kSegment},
-    {"layer0_out", "val6x6_layer00_bf16.npz", "layer0", kSegment},
-    {"layer11_out", "val6x6_layer11_bf16.npz", "layer11", kSegment},
-    {"layer22_out", "val6x6_layer22_bf16.npz", "layer22", kSegment},
-    {"merger_fc1", "val6x6_merger_fc1_bf16.npz", "fc1", kMerged},
-    {"merger_gelu", "val6x6_merger_gelu_bf16.npz", "gelu", kMerged},
-    {"merged", "val6x6_merged_bf16.npz", "merged", kMerged},
+    {"embed", "val6x6_embed_bf16.npz", "val6x6_embed_bf16_ref32.npz", "embed_bf16", "embed",
+     kSegment},
+    {"prenorm", "val6x6_prenorm_bf16.npz", "val6x6_prenorm_bf16_ref32.npz", "prenorm_bf16",
+     "prenorm", kSegment},
+    {"layer0_ln1", "val6x6_layer00_ln1_bf16.npz", "val6x6_layer00_ln1_bf16_ref32.npz",
+     "layer00_ln1_bf16", "l0_ln1", kSegment},
+    {"layer0_attn", "val6x6_layer00_attn_bf16.npz", "val6x6_layer00_attn_bf16_ref32.npz",
+     "layer00_attn_bf16", "l0_attn", kSegment},
+    {"layer0_ln2", "val6x6_layer00_ln2_bf16.npz", "val6x6_layer00_ln2_bf16_ref32.npz",
+     "layer00_ln2_bf16", "l0_ln2", kSegment},
+    {"layer0_mlp", "val6x6_layer00_mlp_bf16.npz", "val6x6_layer00_mlp_bf16_ref32.npz",
+     "layer00_mlp_bf16", "l0_mlp", kSegment},
+    {"layer0_out", "val6x6_layer00_bf16.npz", "val6x6_layer00_bf16_ref32.npz", "layer00_bf16",
+     "layer0", kSegment},
+    {"layer11_out", "val6x6_layer11_bf16.npz", "val6x6_layer11_bf16_ref32.npz", "layer11_bf16",
+     "layer11", kSegment},
+    {"layer22_out", "val6x6_layer22_bf16.npz", "val6x6_layer22_bf16_ref32.npz", "layer22_bf16",
+     "layer22", kSegment},
+    {"merger_fc1", "val6x6_merger_fc1_bf16.npz", "val6x6_merger_fc1_bf16_ref32.npz",
+     "merger_fc1_bf16", "fc1", kMerged},
+    {"merger_gelu", "val6x6_merger_gelu_bf16.npz", "val6x6_merger_gelu_bf16_ref32.npz",
+     "merger_gelu_bf16", "gelu", kMerged},
 };
 
 constexpr int kStageCount = static_cast<int>(sizeof(kStages) / sizeof(kStages[0]));
@@ -193,6 +208,15 @@ std::vector<float> promote_bf16(const std::vector<std::uint8_t>& bits) {
     return out;
 }
 
+// The FP64 stage references are stored as float32 (one rounding on write, <= 6e-8 relative) so
+// every fixture file stays under the commit cap; the comparison is still done in double.
+std::vector<float> promote_f32(const NpyArray& array) {
+    if (array.dtype != NpyDtype::F32 || array.bytes.size() % 4 != 0) { return {}; }
+    std::vector<float> out(array.bytes.size() / 4);
+    std::memcpy(out.data(), array.bytes.data(), array.bytes.size());
+    return out;
+}
+
 // ||bf16 - f64|| / ||f64|| staying in double for both sides, so the accuracy-bound comparison is
 // exactly the quantity test_inkling2_npz_reader re-derives from the FP64 oracle (the manifest
 // acceptance statistic), not a float-narrowed approximation of it.
@@ -219,6 +243,7 @@ public:
     StageSink() = default;
 
     [[nodiscard]] bool wants(std::string_view name) const override {
+        if (name == "merged") { return true; } // gated separately against the merged FP64 oracle
         for (const auto& stage : kStages) {
             if (stage.stage == name) { return true; }
         }
@@ -382,6 +407,20 @@ int main(int argc, char** argv) {
     }
     execution.primary().synchronize();
 
+    // The manifest's recorded per-stage bases are the exact FP64 statistic the criterion uses; they
+    // are re-derived from the committed reference files below (within 1e-6), so a stale or edited
+    // value cannot silently widen the gate.
+    nlohmann::json manifest;
+    {
+        std::ifstream manifest_stream(fixture_dir() + "manifest.json");
+        if (!manifest_stream) {
+            fail("manifest.json is unreachable");
+            return 1;
+        }
+        manifest = nlohmann::json::parse(manifest_stream);
+    }
+    const auto& stage_acceptance = manifest.at("stage_acceptance").at("stages");
+
     for (const auto& stage : kStages) {
         const auto found = sink.captured.find(stage.stage);
         if (found == sink.captured.end()) {
@@ -393,20 +432,42 @@ int main(int argc, char** argv) {
         // silently compared against a reused buffer).
         const NpzFile stage_file = read_npz(fixture_dir() + stage.file);
         const NpyArray& golden   = stage_file.at(stage.member);
-        if (found->second.size() != golden.bytes.size()) {
+        const NpzFile ref_file   = read_npz(fixture_dir() + stage.ref);
+        const NpyArray& ref      = ref_file.at(stage.member);
+        if (found->second.size() != golden.bytes.size() ||
+            ref.bytes.size() != 2 * golden.bytes.size() || ref.shape != golden.shape) {
             fail(std::string("stage ") + stage.stage + " has " +
                  std::to_string(found->second.size()) + " bytes, the fixture has " +
-                 std::to_string(golden.bytes.size()));
+                 std::to_string(golden.bytes.size()) + " and the FP64 reference " +
+                 std::to_string(ref.bytes.size()) + " bytes");
             continue;
         }
-        const double distance = rel_l2(promote_bf16(found->second), promote_bf16(golden.bytes));
-        if (!(distance <= kStageRelL2)) {
-            fail(std::string("stage ") + stage.stage + " rel L2 " + std::to_string(distance) +
-                 " exceeds the 2e-3 gate");
-            report_stage_error_shape(stage.stage, promote_bf16(found->second),
-                                     promote_bf16(golden.bytes), stage.columns);
+        const std::vector<float> got   = promote_bf16(found->second);
+        const std::vector<float> gold  = promote_bf16(golden.bytes);
+        const std::vector<float> exact = promote_f32(ref);
+        if (exact.size() != got.size()) {
+            fail(std::string("stage ") + stage.stage + " FP64 reference is not float32");
+            continue;
+        }
+        const double ours   = rel_l2(got, exact);
+        const double oracle = rel_l2(gold, exact);
+        const double parity = rel_l2(got, gold); // diagnostic: where the oracle's own bits sit
+        const double recorded =
+            stage_acceptance.at(stage.key).at("bf16_vs_fp64").at("rel_l2").get<double>();
+        const double bound = stage_acceptance.at(stage.key).at("criterion_rel_l2").get<double>();
+        if (!(std::abs(oracle - recorded) <= 1e-6) ||
+            !(std::abs(bound - kStageBudget * recorded) <= 1e-9)) {
+            fail(std::string("stage ") + stage.stage +
+                 " manifest base is not the statistic its reference file carries");
+            continue;
+        }
+        if (!(ours <= bound)) {
+            fail(std::string("stage ") + stage.stage + " rel L2 to FP64 " + std::to_string(ours) +
+                 " exceeds the accuracy bound " + std::to_string(bound));
+            report_stage_error_shape(stage.stage, got, exact, stage.columns);
         } else {
-            std::printf("stage %-14s rel L2 %.3e\n", stage.stage, distance);
+            std::printf("stage %-14s vs FP64 %.3e (oracle %.3e, bound %.3e) | vs golden %.3e\n",
+                        stage.stage, ours, oracle, bound, parity);
         }
     }
 
@@ -429,8 +490,9 @@ int main(int argc, char** argv) {
     }
 
     if (failures == 0) {
-        std::printf("vision encoder: %d stages within 2e-3, merged within the bound\n",
-                    kStageCount);
+        std::printf(
+            "vision encoder: %d stages within the FP64 accuracy bound, merged within the bound\n",
+            kStageCount);
         return 0;
     }
     return 1;

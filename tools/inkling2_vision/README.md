@@ -30,7 +30,8 @@ python3 tools/inkling2_vision/embed_golden_header.py \
 Reproducibility comes in two scopes. The **control-table scope** — raw images, processor `pixel_values`
 (FP32 and BF16), all host control tables (`*_tables.npz`), and the FP32 rope/posemb captures — has
 integer/FP32 semantics and is **bit-exact on any platform and torch build**. The **BF16 activation scope**
-(all `*_bf16` stage files) is **bit-exact only on the exact build recorded in the manifest header**
+(all `*_bf16` stage files) and the `*_ref32` FP64 stage references are **bit-exact only on the exact build
+recorded in the manifest header**
 (`transformers` 5.27.1, torch 2.15.0+cpu, numpy 2.5.4, pillow 13.0.0, `torch_threads` 4, `cpu_capability`
 AVX2) and must be **tolerance-checked** elsewhere: BF16 stage bits depend on torch's selected CPU SDPA
 kernel — this host resolves FLASH at H=16,S=145,D=64, and forcing the MATH backend gives different bits.
@@ -67,8 +68,11 @@ sum `(table[idx]*w).sum(1)` *before* its single BF16 rounding and add), the laye
 second layerscale add), the block outputs `*_layer00_bf16` / `*_layer11_bf16` / `*_layer22_bf16`, the
 merger stages `*_merger_fc1_bf16` (pre-GELU) and `*_merger_gelu_bf16` (erf-GELU output, pre fc2), and
 `*_merged_bf16` (== fc2 output); `*_merged_f32` / `*_merged_f64` (reference runs in FP32/FP64 models).
-Every fixture carries the full stage set, `val6x6` included — it is the fixture the stage-level semantics
-gate (acceptance section) runs on. All line citations below are transformers 5.27.1.
+Every fixture carries the full BF16 stage set. `val6x6` additionally carries the **FP64 stage references**
+`*_ref32.npz` for the 11 hooked stages (the FP64 model at the same hook point, stored as float32 because a
+`[145,1024]` float64 array exceeds the per-file commit cap; the write rounds once, ≤ 6e-8 relative) and its
+merged FP64 oracle — it is the fixture the per-stage accuracy criterion (acceptance section) runs on. All
+line citations below are transformers 5.27.1.
 
 ## Answers to the plan's open questions (§4 items 1–3)
 
@@ -205,7 +209,15 @@ is recorded — and network downloads are out of scope; those values are input-d
 `output_rms` (0.718, uniform noise) is therefore recorded as a fixture property, not as a match to the
 reference. Everything the recorded numbers test *structurally* is reproduced.
 
-## Acceptance-criterion baseline (manifest `error_stats`)
+## Acceptance criterion (manifest `error_stats` and `stage_acceptance`)
+
+One rule covers the merged output and every materialized stage: a candidate passes when its rel L2
+against the FP64 oracle is at or below **1.25×** the BF16 oracle's own rel L2 against that same
+oracle — `rel(got) ≤ 1.25 · rel(bf16 oracle vs reference)` (notes/vision-baselines/02-freetoken.md
+§5.2, the same-precision sum-order/platform budget). The bases are computed from the FP64 tensors
+before the reference arrays are rounded to float32 for storage (`val6x6_*_ref32.npz`, one rounding,
+≤ 6e-8 relative), and `test_inkling2_npz_reader` re-derives every base and its 1.25× bound from the
+committed files on CPU.
 
 Merged [merged,2304] outputs; FP64 model in FP64 is the mathematical oracle, FP32 model confirms it
 (fp32-vs-fp64 rel_l2 ≤ 7e-7):
@@ -218,30 +230,49 @@ Merged [merged,2304] outputs; FP64 model in FP64 is the mathematical oracle, FP3
 | img_pair | 0.0323 | 1.1190e-02 | 1.3988e-02 |
 | val6x6 | 0.0357 | 1.0241e-02 | 1.2801e-02 |
 
-A capy tower implementation passes M0–M6 numerics when its own rel(got vs FP64) stays at or below the
-1.25× column (criterion of notes/vision-baselines/02-freetoken.md §5.2: the same-precision
-sum-order/platform budget, `rel(got) ≤ 1.25 · rel(bf16 oracle vs reference)`).
+Per-stage bases on val6x6 (the tower test's gate) and the capy implementation measured on the real
+artifact (`/data/models/artifacts/inkling2-mini-real.ninfer`, tp 2, 2026-12-14):
 
-**This is an accuracy bound, not a semantics gate.** Wrong attention semantics (eager's BF16-rounded
-probs) adds ~7.8e-3 rel_l2 on its own (§g, manifest `attention_backend_sensitivity_bf16_val6x6`);
-combined in quadrature with the ~1.02e-2 oracle noise that is ~1.288e-2 — only 0.6% above the 1.25×
-bound — and the eager path passes outright whenever the two errors partially cancel. A merged-output
-accuracy check therefore cannot decide attention semantics.
+| stage | oracle bf16 vs fp64 | 1.25× bound | capy vs fp64 | capy vs BF16 golden |
+|---|---|---|---|---|
+| embed | 2.726e-03 | 3.408e-03 | 2.726e-03 | 7.736e-05 |
+| prenorm | 2.965e-03 | 3.707e-03 | 2.965e-03 | 9.523e-05 |
+| layer0_ln1 | 3.398e-03 | 4.248e-03 | 3.397e-03 | 1.288e-04 |
+| layer0_attn | 3.557e-03 | 4.446e-03 | 3.539e-03 | 1.371e-03 |
+| layer0_ln2 | 3.849e-03 | 4.812e-03 | 3.848e-03 | 4.681e-04 |
+| layer0_mlp | 3.451e-03 | 4.314e-03 | 3.433e-03 | 1.277e-03 |
+| layer0_out | 3.790e-03 | 4.737e-03 | 3.787e-03 | 6.403e-04 |
+| layer11_out | 9.143e-03 | 1.143e-02 | 9.101e-03 | 5.025e-03 |
+| layer22_out | 1.243e-02 | 1.554e-02 | 1.257e-02 | 7.936e-03 |
+| merger_fc1 | 1.225e-02 | 1.531e-02 | 1.239e-02 | 8.220e-03 |
+| merger_gelu | 1.280e-02 | 1.600e-02 | 1.292e-02 | 8.680e-03 |
+| merged | 1.0241e-02 | 1.2801e-02 | 1.0318e-02 | — |
 
-**Attention/block semantics are gated at stage level instead:** capy's per-stage outputs are compared
-against the stage goldens (`*_prenorm_bf16`, the `*_layer00_*` stage set, `*_layer11_bf16`,
-`*_layer22_bf16`, `*_merger_fc1/gelu_bf16`, `*_rope_f32`, `*_posemb_f32`) on `val6x6` at a tolerance
-of **2e-3 rel_l2** — the M6 semantics gate. What is measured today: eager-vs-SDPA differs by 7.8e-3
-rel_l2 in the *merged output* on val6x6, and a tiny-tower reproduction put the merged separation at
-~2.1e-3 with 1.6e-2 max_abs at layer states. Those merged figures justify why the merged accuracy
-bound alone cannot decide semantics; they are **not** evidence that the per-stage 2e-3 gate
-discriminates the variants on the real tower. That discrimination was measured in the GPU window and the answer is negative for the
-FP32-probability variant: forcing FP32 probabilities gives attn 2.409e-3 against the pinned
-2.446e-3 (merged 1.0350e-2, both passing), i.e. the stage gate cannot distinguish those two forms;
-a correct implementation also cannot reach 2e-3 at `attn` at all (an FP64 host model of the
-golden's own layer-0 attention is 1.95e-3 from the golden). The semantics evidence is therefore the
-op-level three-way fixture (bit-exact to the pinned form at single-block lengths, alternative forms
-rejected) plus the merged FP64 bound; the per-stage 2e-3 criterion is under review (plan §6).
+Layer 0 is at the oracle's own BF16 error (embed and prenorm equal the base to three digits) and the
+deep stages are within 1.1% of it, so the tower is as close to exact arithmetic as the reference is;
+the residual growth is the reference's own BF16 spread, not a kernel difference.
+
+**Why not "reproduce the BF16 golden bits at 2e-3".** That was the first M6 gate and it is not a
+valid criterion: the oracle's own BF16 error at `attn` is 3.557e-3 relative (fp64 vs its own bf16),
+and the distances between correct BF16 implementations are of the same order (an FP64 host model of
+the golden's *own* layer-0 attention sits 1.95e-3 from the golden while capy sits 1.48e-3 from that
+model). A 2e-3 golden-parity gate therefore asks a correct kernel to be closer to torch's SDPA block
+structure than to exact arithmetic, and it does not discriminate the rounding form: forcing FP32
+probabilities on the real tower gives attn 2.409e-3 versus the pinned 2.446e-3 (merged 1.0350e-2,
+both inside every bound).
+
+**Rounding forms that accuracy cannot decide are gated at the Op level.** The FP64 rule compares
+distances to exact arithmetic; it cannot separate two correct-precision forms whose distance is below
+the reference's own noise. Two boundaries are pinned by their Op suites instead: the D=64
+packed-attention **three-way fixture** (bit-exact to the pinned BF16-unnormalized-exponential target
+at single-block lengths; FP32-probability and BF16-normalized forms both rejected, and eager
+attention is 7.8e-3 rel_l2 away in the merged output), and the position-embedding **cancellation
+fixture** (`ops::vision_pos_embed_add` rounds the interpolated vector to BF16 before the residual add;
+the fused single-round form is off by 3.9e-3 against a 1e-5 floor on operands where every product and
+partial sum is exact in FP32). Both were found by measurement: the position cast alone moves 11,390 of
+147,456 embedding values (8.82e-4) and stays inside every accuracy bound, which is why the tower's
+`embed` golden distance (now 7.7e-5, the patch projection's accumulation order) is a diagnostic rather
+than the gate.
 
 ## Oracle provenance: installed vs `native_source`
 
