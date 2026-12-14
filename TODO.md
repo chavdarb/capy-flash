@@ -15,15 +15,17 @@ questions). The detailed architecture, code structure, APIs and test-gated steps
 [`notes/vision-baselines/`](notes/vision-baselines/). Per `AGENTS.md` these are temporary plans for
 active work: keep them current, remove them when the work is completed or abandoned.
 
-Status: **implementation branch.** M0 goldens (`tools/inkling2_vision`, 53 fixtures, `--verify`
-bit-exact), M1 converter + synthetic tower (107-pass convert suite), M2 config parse (CPU suite,
-Engine guard still closed), and M4 ops routes (`scaled_residual_add` complete; rope and packed
-attention register the D=64 profiles with named kernel-pending throws) plus their qualification
-suites are committed; each step was reviewed by a separate reviewer (all Critical/Important
-findings fixed or in review). Remaining: M3 host tables, M5 processor, the two D=64 kernels,
-M6 tower + splice, M7 program, M8 serving, M9 docs, and every GPU qualification in the deferred
-window. The Issue is not filed; per `CONTRIBUTING.md` the direction and ownership model need
-maintainer confirmation before this becomes a PR.
+Status: **implementation branch.** Committed: M0 goldens (`tools/inkling2_vision`, 103 fixtures
+with per-stage coverage, `--verify` bit-exact incl. recomputed acceptance stats), M1 converter +
+synthetic tower (120-pass convert suite; stored config = the 13-member contract), M2 config parse
+(16×64 geometry pinned; Engine guard still closed), M3 host control tables + patchify payload +
+placeholder runs (CPU test byte-exact vs goldens), and M4 ops routes (`scaled_residual_add`
+complete; rope and packed attention register the D=64 profiles with named kernel-pending throws)
+plus their qualification suites; each step was reviewed by a separate reviewer (all
+Critical/Important findings fixed). In flight: M5 image acquisition. Remaining: the two D=64
+kernels, M6 tower + splice, M7 program + synthetic artifact, M8 serving, M9 docs, and every GPU
+qualification in the deferred window. The Issue is not filed; per `CONTRIBUTING.md` the direction
+and ownership model need maintainer confirmation before this becomes a PR.
 
 ## Milestones
 
@@ -39,17 +41,17 @@ maintainer confirmation before this becomes a PR.
       (public, 422 BF16 tensors, `validation.json`). Do NOT copy TensorFold's three deviations:
       multiplicative norm `v·RN32(2/255)−1` (misses v=127), single-rounded LayerScale, SFU
       `__sincosf`/`ex2.approx` math.
-- [ ] **1. Conversion.** `tools/convert/inkling2_recipes.py`: `vision` component — BF16 verbatim
-      (Q8 decision open, Issue question 2), attention QKV stacking choice per the one-Linear-per-input
-      convention, processor configs stored with the artifact (`weight-conversion.md` pattern:
-      "Vision adds its image and video processor configs").
-      Verify: conversion + digests + loading on the synthetic route (milestone 2).
-- [ ] **2. Artifact + config.** `inkling2_vision` component model_type accepted
-      (`registered_vision` or the family's own resolution — check where the family validates
-      component names); `parse_config`
-      ([src/models/inkling2/config.cpp:221](src/models/inkling2/config.cpp)) reads `vision_config`
-      members (patch 20, merge 2, posemb grid 32, axial rope, projection 4096, text_hidden 2304);
-      extend the synthetic artifact tooling (`NINFER_TEST_INKLING2_SYNTH_ARTIFACT`).
+- [x] **1. Conversion.** Done — `vision` component in `tools/convert/inkling2.py`: BF16 verbatim
+      (422 tensors byte-exact, Q8 decision stays open, Issue question 2), q/k/v/out never fused,
+      stored config whitelisted to the engine's 13-member contract (`mlp_ratio` integer,
+      `projector_bias=false` only), `processor_config.json` stored verbatim as a component
+      resource; the synthetic generator emits a 16-head×64 tiny tower with a reload check.
+      Verify: 120-pass `tests/convert` suite; loading on the synthetic route is a milestone-7 item.
+- [ ] **2. Artifact + config.** Config half done: `parse_vision_config` reads the 13-member
+      contract (16 heads of 64 pinned, θ default 10000, `text_hidden_size` cross-check) and
+      `parse_config` fills `Config::vision` with `--vision` (cpu suite green). Still open: the
+      synthetic artifact carries the component end-to-end (`NINFER_TEST_INKLING2_SYNTH_ARTIFACT`,
+      milestone 7) and the Engine guard in `validate_options` drops at M8.
 - [ ] **3. Tower math (the dominant cost).** New forward in `src/models/inkling2/` (family-separation
       rule: no model code shared with `qwen3_5`): patchify Linear(1200→1024) on 40×40 merged tiles;
       CLS = class_embedding + cls_position_embedding; bilinear posemb interpolation over the 32²
