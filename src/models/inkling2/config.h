@@ -135,12 +135,13 @@ struct VisionConfig {
     float layer_norm_eps      = 0; // 1e-5, every LayerNorm of the tower and the merger
 
     // The patches and the adapter that turns merge_size * merge_size of them into one text token:
-    // the patch vector is 3 * temporal_patch_size * patch_size * patch_size wide (1200).
-    // posemb_grid_size is the side of the learned position-embedding grid (32 by 32 rows),
-    // bilinearly interpolated to each image's patch grid. temporal_patch_size is read here and
-    // stays the constant 2 of the single-frame path: an input of more than one frame (video) is
-    // refused where the patches are prepared, not by this config. text_hidden_size is checked
-    // against the Text component's hidden_size by parse_config, as the drafters' are.
+    // one frame's patch vector is 3 * patch_size * patch_size wide (1200, the width the released
+    // tower's patch embedding is stacked at; the temporal size is the video stride and does not
+    // widen one frame). posemb_grid_size is the side of the learned position-embedding grid
+    // (32 by 32 rows), bilinearly interpolated to each image's patch grid. temporal_patch_size is
+    // read here and stays the constant 2 of the single-frame path: an input of more than one frame
+    // (video) is refused where the patches are prepared, not by this config. text_hidden_size is
+    // checked against the Text component's hidden_size by parse_config, as the drafters' are.
     std::uint32_t patch_size          = 0; // native_patch_size: 20
     std::uint32_t merge_size          = 0; // adapter_merge_size: 2
     std::uint32_t posemb_grid_size    = 0; // 32
@@ -179,14 +180,17 @@ struct Config {
 [[nodiscard]] TextConfig parse_text_config(const artifact::Json& value);
 
 // The `vision` component config: the checkpoint's vision_config, every member read or checked
-// against the one value this implementation supports (an unknown member is an error), model_type
-// checked against kVisionModelType, projector_bias required to be absent or false, and head_dim
-// required to divide hidden_size exactly. text_hidden_size is compared with the Text component's
-// hidden_size by parse_config, which knows both.
+// against the one value this implementation supports (an unknown member is an error): model_type
+// checked against kVisionModelType, projector_bias required to be absent or false, head_dim
+// required to divide hidden_size exactly and to be the registered 64, temporal_patch_size the
+// constant of the single-frame path, and rope_theta a positive real of the optional
+// `rope_parameters`. text_hidden_size is compared with the Text component's hidden_size by
+// parse_config, which knows both.
 [[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& value);
 
 // The text component of an Inkling 2 artifact and, with options.speculative = Mtp, its `mtp`
-// component (the DSpark drafter), with DFlash2 its `dflash2` component. Vision is rejected.
+// component (the DSpark drafter), with DFlash2 its `dflash2` component, and with options.vision its
+// `vision` component; an artifact without that component refuses --vision.
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 
 // Whether the artifact's Text component names this implementation (architecture and model_type).

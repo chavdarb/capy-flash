@@ -14,6 +14,16 @@ using artifact::Json;
 // the whole context, the others over the sliding window.
 constexpr std::uint32_t kGlobalLayerPeriod = 6;
 
+// The Vision tower's head width: the whole width its axial 2-D RoPE rotates, and the only one with
+// a registered attention and RoPE geometry (16 heads of 64 on the released tower).
+constexpr std::uint32_t kVisionHeadDim = 64;
+
+// The temporal patch size of the single-frame path: the tower's patch embedding is stacked for one
+// frame (3 channels of patch_size by patch_size: 1200 on the released tower), so another temporal
+// size names a tower with no implementation. An input of more than one frame (video) is refused
+// where the patches are prepared.
+constexpr std::uint32_t kVisionTemporalPatchSize = 2;
+
 std::uint32_t dimension(const Json& config, const char* name) {
     const auto n = artifact::require_u64(config.at(name), name, true);
     if (n > std::numeric_limits<std::int32_t>::max()) {
@@ -205,6 +215,56 @@ TextConfig parse_text_config(const Json& value) {
     return out;
 }
 
+VisionConfig parse_vision_config(const Json& value) {
+    artifact::require_members(value,
+                              {"model_type", "hidden_size", "num_hidden_layers",
+                               "num_attention_heads", "mlp_ratio", "layer_norm_eps",
+                               "native_patch_size", "adapter_merge_size", "posemb_grid_size",
+                               "temporal_patch_size", "projection_hidden_dim", "text_hidden_size"},
+                              {"projector_bias", "rope_parameters"}, "Inkling 2 vision config");
+    if (value.at("model_type") != std::string(kVisionModelType)) {
+        throw ArtifactError("vision component is not " + std::string(kVisionModelType));
+    }
+    VisionConfig out;
+    out.depth               = dimension(value, "num_hidden_layers");
+    out.hidden_size         = dimension(value, "hidden_size");
+    out.num_heads           = dimension(value, "num_attention_heads");
+    out.mlp_ratio           = dimension(value, "mlp_ratio");
+    out.layer_norm_eps      = positive_float(value, "layer_norm_eps");
+    out.patch_size          = dimension(value, "native_patch_size");
+    out.merge_size          = dimension(value, "adapter_merge_size");
+    out.posemb_grid_size    = dimension(value, "posemb_grid_size");
+    out.temporal_patch_size = dimension(value, "temporal_patch_size");
+    out.projection_hidden   = dimension(value, "projection_hidden_dim");
+    out.text_hidden_size    = dimension(value, "text_hidden_size");
+    // Only an integral mlp_ratio has an implementation: the MLP's intermediate width is
+    // hidden_size * mlp_ratio, the checkpoint writes the real 4.0 and the converter stores the
+    // integer, so the integer read above is the contract.
+    if (out.hidden_size % out.num_heads) {
+        throw ArtifactError("vision hidden_size must be a multiple of the attention heads");
+    }
+    if (out.hidden_size / out.num_heads != kVisionHeadDim) {
+        throw ArtifactError("vision head_dim must be " + std::to_string(kVisionHeadDim) +
+                            ": the axial 2-D RoPE rotates the whole head width and no other is "
+                            "registered");
+    }
+    fixed(value, "temporal_patch_size", kVisionTemporalPatchSize);
+    // The bias-free projector is the only one with an implementation: the merger's fc1 and fc2
+    // carry no bias tensors. The converter refuses a checkpoint with biases, and its stored member
+    // is checked here too.
+    fixed(value, "projector_bias", false);
+    // The released checkpoint carries no rope_parameters and the reference's own defaults are the
+    // axial type with theta 10000; a stored member must name the same mathematics.
+    if (value.contains("rope_parameters")) {
+        const auto& rope = value.at("rope_parameters");
+        artifact::require_members(rope, {}, {"rope_theta", "rope_type"},
+                                  "Inkling 2 vision rope_parameters");
+        fixed(rope, "rope_type", "axial");
+        if (rope.contains("rope_theta")) { out.rope_theta = positive_float(rope, "rope_theta"); }
+    }
+    return out;
+}
+
 bool is_inkling2(const artifact::Directory& directory) {
     const auto found = directory.components.find("text");
     if (found == directory.components.end()) { return false; }
@@ -218,17 +278,13 @@ bool is_inkling2(const artifact::Directory& directory) {
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     try {
-        if (options.vision) {
-            throw ArtifactError("only the Text backbone and its drafters are implemented (no "
-                                "Vision)");
-        }
         if (options.purpose != EnginePurpose::Generation &&
             options.purpose != EnginePurpose::CausalScoring) {
             throw ArtifactError("unknown loading purpose");
         }
         Config out{with_loop_contrast(parse_text_config(directory.component("text").config),
                                       options.loop_contrast),
-                   std::nullopt, std::nullopt};
+                   std::nullopt, std::nullopt, std::nullopt};
         // An artifact without the selected drafter decodes without it; --spec auto chooses between
         // the two and needs both.
         const bool paired = options.speculative == SpeculativeBackend::Auto;
@@ -245,6 +301,19 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             directory.components.contains("dflash2")) {
             out.dflash2 =
                 draft::parse_dflash2_config(directory.component("dflash2").config, out.text);
+        }
+        // --vision: the tower of an artifact that carries one. An artifact without the component
+        // has no Vision, and startup refuses it there, as a Qwen artifact without Vision does.
+        if (options.vision) {
+            if (!directory.components.contains("vision")) {
+                throw ArtifactError("--vision needs the vision component: reconvert the checkpoint "
+                                    "with tools/convert/inkling2.py --components "
+                                    "text,mtp,dflash2,vision");
+            }
+            out.vision = parse_vision_config(directory.component("vision").config);
+            if (out.vision->text_hidden_size != out.text.hidden_size) {
+                throw ArtifactError("text_hidden_size must be the Text component's hidden_size");
+            }
         }
         return out;
     } catch (const std::exception& error) {

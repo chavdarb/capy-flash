@@ -5,6 +5,13 @@ ninfer_add_test(ninfer_inkling2_config_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_loading)
 
+# The Vision component's config: the released checkpoint's vision_config as the converter stores it,
+# its rejections, and parse_config's reading of the `vision` component with --vision (CPU only).
+ninfer_add_test(ninfer_inkling2_vision_config_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_config.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_loading)
+
 # Tensor-parallel placement of every logical parameter of the released and the synthetic
 # geometry (CPU only).
 ninfer_add_test(ninfer_inkling2_shard_map_test
