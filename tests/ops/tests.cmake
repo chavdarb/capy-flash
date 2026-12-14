@@ -3,6 +3,7 @@ set(ninfer_op_tests
   gelu
   silu_mul
   residual_add
+  scaled_residual_add
   sigmoid_mul
   rmsnorm
   rmsnorm_pack_tail
