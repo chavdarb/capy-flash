@@ -21,7 +21,8 @@ the profile:
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
 | `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
-| `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (text, and images with `NINFER_VISION=1`; one request at a time; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
+| `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` (text only) | `capy-serve-inkling2-mini.sh` (one request at a time; both drafters with `--spec auto`) | none (flags in the launcher) | 2 |
+| `inkling2-mini-vision` | [Build locally](#build-inkling-2-mini-with-vision) | `capy-serve-inkling2-mini.sh --vision` | none (flags in the launcher) | 2 |
 
 RAM, disk and download size of each model: [Pick a model](../../README.md#pick-a-model).
 
@@ -91,8 +92,8 @@ arrive. With the profile's `--max-concurrency 1` one request decodes at 321-322 
   `serve-27b-16gb.sh`) turn Vision on. It costs VRAM that would otherwise go to the KV pool. To turn it off:
   `NINFER_VISION=0` with the launchers, or `--no-vision` after the profile (it also drops the profile's
   `--vision-device` and `--max-vision-tokens`).
-- Inkling 2 Mini's artifact carries its own tower (BF16, from the same checkpoint). Put `NINFER_VISION=1` before
-  the launcher (or `--vision` after the artifact); the tower's ~1 GiB per board comes from the context, so the
+- Inkling 2 Mini images need a [locally built artifact](#build-inkling-2-mini-with-vision) with the BF16 tower.
+  Set `NINFER_VISION=1` or pass `--vision` to the launcher. The tower's ~1 GiB per board comes from the context, so the
   launcher reserves 196,608 tokens then (163,840 with LoopCD and both drafters). The ceiling is 4096 merged tokens
   (`--max-vision-tokens` above it stops the start), and an image past it is refused, never resized.
 - The Flash-Next artifacts that `install.sh` downloads are text only, and the Flash-Next profiles leave Vision off.
@@ -272,6 +273,34 @@ On Qwen3.8-27B:
 On the Qwen models, the context cache keeps retained conversations in VRAM, in RAM (Host tiers) and, opt-in, on disk
 ([Disk tier](options.md#disk-tier-of-the-context-cache)); a request's KV reservation is a lease that grows with its answer
 ([Start the server](start.md)).
+
+### Build Inkling 2 Mini with vision
+
+From the source checkout, activate a Python 3.11+ environment with PyTorch, NumPy, safetensors, and the Hugging
+Face CLI (`hf`). Allow **45 GB free** for the two checkpoints (about 21 GB combined) and the 20.97 GB output.
+Conversion runs on the CPU. Serving requires two 16 GB RTX 50-series GPUs and a
+[source build of `ninfer-serve`](../../README.md#build) from this checkout.
+
+```bash
+bash ./install.sh --model inkling2-mini-vision
+NINFER_SERVE="$PWD/build/apps/ninfer-serve" NINFER_VISION=1 bash tools/release/capy-serve-inkling2-mini.sh
+```
+
+The option builds and validates the model without downloading a prebuilt server. It writes
+`~/capy-flash/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4-vision.ninfer`. If you install with `--dir DIR`,
+set `NINFER_INSTALL_DIR=DIR` when launching from the checkout. The text-only download from
+`--model inkling2-mini` and its `--verify-model` checksums remain separate. The local artifact uses the official
+checkpoint's DSpark weights; the published text-only artifact uses a fine-tuned DSpark drafter.
+
+To reuse the checkpoints you already have, run
+`python3 tools/capy_flash/add_vision_inkling.py --checkpoint /path/to/Inkling-2-Mini --dflash2-checkpoint /path/to/Inkling-2-Mini-DFlash2`.
+Omit either checkpoint option to download it. The standalone tool refuses to overwrite an existing output; pass
+`--verify-only` to check its v3 framing, components, and vision processor resource.
+
+With no explicit artifact path, the launcher selects the installed text or vision artifact using the same setting as
+the default context size: 253,952 tokens for text or 196,608 for vision, with lower defaults when LoopCD runs with
+both drafters. The last `--vision` or `--no-vision` flag wins over `NINFER_VISION`. An explicit artifact path
+overrides file selection.
 
 ### On Inkling 2 Mini
 

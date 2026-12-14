@@ -129,10 +129,13 @@ checkpoint's DSpark drafter (`mtp.safetensors`, BF16 words kept; its head's outp
 the output head), which `--spec mtp` uses; with the default `text` the artifact has no drafter.
 `--components text,dflash2 --source dflash2=DIR` adds a DFlash2 drafter from its own checkpoint (e.g.
 `incoai/Inkling-2-Mini-DFlash2`, projections stored Q8), which `--spec dflash2` uses; `--components text,mtp,dflash2`
-keeps both drafters, which `--spec auto` (the launcher's default) needs; adding `vision` gives the released artifact
-(20.97 GB), with the fine-tuned DSpark drafter in place of the checkpoint's `mtp.safetensors`. The text component alone
+keeps both drafters, which `--spec auto` (the launcher's default) needs. The published text-only artifact uses a
+fine-tuned DSpark drafter in place of the checkpoint's `mtp.safetensors`. Adding `vision` locally keeps the
+checkpoint's own DSpark weights. The text component alone
 converts on the CPU in a minute or less (1 GB of RAM) into 19.0 GB; with the DSpark drafter the artifact is 19.7 GB,
-with both drafters 20.3 GB, with the tower and both drafters 20.97 GB. The checkpoint takes 20.2 GB:
+with both drafters 20.3 GB, with the tower and both drafters 20.97 GB. Use the
+[vision installer](serving/capy-flash.md#build-inkling-2-mini-with-vision) to build the standard installed artifact,
+or run the underlying conversion directly for a custom path. The base checkpoint takes 20.2 GB:
 
 ```bash
 hf download thinkingmachines/Inkling-2-Mini --local-dir /path/to/Inkling-2-Mini
@@ -145,7 +148,7 @@ python3 -m tools.convert \
   --source dflash2=/path/to/Inkling-2-Mini-DFlash2 \
   --device cpu \
   --name inkling-2-mini \
-  --out models/capy-flash-inkling2-mini-nvfp4.ninfer
+  --out models/capy-flash-inkling2-mini-nvfp4-vision.ninfer
 ```
 
 With the Transformers of the Inkling 2 implementation installed, `tools/ref_ink/check_conversion.py`
@@ -155,7 +158,7 @@ layers within the reported distance); it exits non-zero on a failure:
 
 ```bash
 python3 -B tools/ref_ink/check_conversion.py --checkpoint /path/to/Inkling-2-Mini \
-  --artifact models/capy-flash-inkling2-mini-nvfp4.ninfer --report check.json
+  --artifact models/capy-flash-inkling2-mini-nvfp4-vision.ninfer --report check.json
 ```
 
 These names select conversion choices. Runtime execution is selected from the architecture,

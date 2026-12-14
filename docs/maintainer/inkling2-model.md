@@ -339,7 +339,7 @@ python3 -B tools/ref_ink/check_conversion.py --checkpoint /path/to/Inkling-2-Min
 ```
 
 `--components` is `text` (the default), `text,mtp`, `text,mtp,dflash2` or `text,mtp,vision,dflash2`
-(the released artifact; the vision component reads the same checkpoint's `model.visual.*`). The
+(the local vision build; the vision component reads the same checkpoint's `model.visual.*`). The
 converter refuses an existing output or
 report path. `check_conversion.py` runs with the Transformers of the Inkling 2 implementation and
 compares the artifact with the reference's own load-time transforms: MXFP8 layers must be

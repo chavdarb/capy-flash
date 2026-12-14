@@ -8,25 +8,28 @@
 #   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
 #                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
 #                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images)
-#                      or inkling2-mini (Inkling 2 Mini, two GPUs, 20.97 GB, text and images)
+#                      inkling2-mini (Inkling 2 Mini, two GPUs, text-only download), or
+#                      inkling2-mini-vision (build Inkling 2 Mini with vision from a source checkout)
 #   --version vX.Y.Z   release tag (default: the latest release)
 #   --check            only check the machine, download nothing
 #   --no-model         download the release only
-#   --verify-model     also check the model's SHA-256 digests (reads every byte: minutes for Flash-Next)
+#   --verify-model     check downloaded model SHA-256 digests (local vision builds are always validated)
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|qwen4-35b|inkling2-mini] [--version vX.Y.Z] [--check] [--no-model] [--verify-model]
+usage: install.sh [--dir DIR] [--model NAME] [--version vX.Y.Z] [--check] [--no-model] [--verify-model]
   --dir DIR          where the release and the model go (default ~/capy-flash)
   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images)
-                     or inkling2-mini (Inkling 2 Mini, two GPUs, 20.97 GB, text and images)
+                      inkling2-mini (Inkling 2 Mini, two GPUs, text-only download), or
+                      inkling2-mini-vision (build Inkling 2 Mini with vision from a source checkout;
+                      model only, about 45 GB free, Python 3.11+ with PyTorch, NumPy and safetensors, and hf)
   --version vX.Y.Z   release tag (default: the latest release)
   --check            only check the machine, download nothing
   --no-model         download the release only
-  --verify-model     also check the model's SHA-256 digests (reads every byte: minutes for Flash-Next)
+  --verify-model     check downloaded model SHA-256 digests (local vision builds are always validated)
 EOF
 }
 
@@ -51,6 +54,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+model_dir=$model
+build_vision=0
 case $model in
   flash-next)
     hf_repo=Feyd89/Qwen3.8-Flash-Next-NVFP4-capy-flash
@@ -88,18 +93,27 @@ case $model in
     launcher=serve-qwen4-35b.sh
     model_id=qwen4-35b-a3b
     need_ram_gib=28 need_disk_gb=47 need_simd=0 need_gpus=2 ;;
-  inkling2-mini)
-    # The artifact holds the text model, its vision tower (BF16, from the same checkpoint) and both
-    # drafters (DSpark, DFlash2): the released weights, not requantized.
+  inkling2-mini|inkling2-mini-vision)
     hf_repo=Feyd89/Inkling-2-Mini-NVFP4-capy-flash
     artifact=capy-flash-inkling2-mini-nvfp4.ninfer
     launcher=capy-serve-inkling2-mini.sh
     model_id=inkling-2-mini
-    need_ram_gib=8 need_disk_gb=23 need_simd=0 need_gpus=2 ;;
-  *) echo "install.sh: --model must be flash-next, flash-next-64gb, 27b, 27b-16gb, qwen4-35b or inkling2-mini" >&2; exit 2 ;;
+    need_ram_gib=8 need_disk_gb=23 need_simd=0 need_gpus=2
+    if [ "$model" = inkling2-mini-vision ]; then
+      if [ "$fetch_model" = 0 ] || [ -n "$version" ]; then
+        echo "install.sh: inkling2-mini-vision builds the artifact only; --no-model and --version do not apply" >&2
+        exit 2
+      fi
+      build_vision=1
+      model_dir=inkling2-mini
+      artifact=capy-flash-inkling2-mini-nvfp4-vision.ninfer
+      need_disk_gb=45
+      case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
+      source_dir=$(cd "$(dirname "${BASH_SOURCE[0]:-./install.sh}")" && pwd)
+    fi ;;
+  *) echo "install.sh: unknown model $model (see --help)" >&2; exit 2 ;;
 esac
-convert_model=0
-if [ -z "$hf_repo" ] && [ "$fetch_model" = 1 ]; then fetch_model=0; convert_model=1; fi
+model_path=$dir/models/$model_dir/$artifact
 
 failed=0
 ok()   { printf '  ok    %s\n' "$*"; }
@@ -151,20 +165,38 @@ fi
 probe=$dir
 while [ ! -d "$probe" ]; do probe=$(dirname "$probe"); done # --check creates nothing
 free_gb=$(df -P -B1000000000 "$probe" | awk 'NR == 2 {print $4}')
-if [ "$fetch_model" = 1 ] && [ ! -e "$dir/models/$model/$artifact" ] && [ "$free_gb" -lt "$need_disk_gb" ]; then
+if [ "$fetch_model" = 1 ] && [ ! -e "$model_path" ] && [ "$free_gb" -lt "$need_disk_gb" ]; then
   fail "$need_disk_gb GB of disk are needed in $dir, $free_gb GB free (choose another --dir)"
 else
   ok "disk: $free_gb GB free in $dir"
 fi
 
-if [ "$fetch_model" = 1 ]; then
+if [ "$fetch_model" = 1 ] && { [ "$build_vision" = 0 ] || [ ! -e "$model_path" ]; }; then
   if command -v hf > /dev/null 2>&1; then ok "Hugging Face CLI (hf)"
   else fail "the Hugging Face CLI is missing: pip install -U 'huggingface_hub[cli]' (or pipx install huggingface_hub)"; fi
 fi
-command -v curl > /dev/null 2>&1 || fail "curl is missing"
+if [ "$build_vision" = 1 ]; then
+  vision_tool=$source_dir/tools/capy_flash/add_vision_inkling.py
+  [ -f "$vision_tool" ] || fail "run bash ./install.sh --model inkling2-mini-vision from a capy-flash source checkout"
+  if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    fail "Python 3.11 or newer is required"
+  elif [ ! -e "$model_path" ] && ! python3 -c 'import numpy, safetensors, torch'; then
+    fail "install NumPy, safetensors and PyTorch in the active Python environment"
+  fi
+else
+  command -v curl > /dev/null 2>&1 || fail "curl is missing"
+fi
 
 if [ "$failed" = 1 ]; then echo "capy-flash: fix the FAIL lines above and run again."; exit 1; fi
 [ "$check_only" = 1 ] && { echo "capy-flash: this machine can serve $model."; exit 0; }
+if [ "$build_vision" = 1 ]; then
+  vision_args=(--dir "$dir")
+  if [ -e "$model_path" ]; then vision_args+=(--verify-only); fi
+  python3 "$vision_tool" "${vision_args[@]}"
+  printf '\nServe from a vision-capable source build (see docs/serving/capy-flash.md):\n\n  NINFER_SERVE=%q NINFER_INSTALL_DIR=%q NINFER_VISION=1 bash %q\n' \
+    "${NINFER_SERVE:-$source_dir/build/apps/ninfer-serve}" "$dir" "$source_dir/tools/release/$launcher"
+  exit 0
+fi
 mkdir -p "$dir"
 
 if [ -z "$version" ]; then
@@ -212,21 +244,6 @@ if [ "$fetch_model" = 1 ]; then
 fi
 
 port=8080
-if [ "$convert_model" = 1 ]; then
-  cat <<EOF
-
-The $model artifact is not published yet: convert it from the checkpoint (Python 3.11 with PyTorch and
-NumPy; about half a minute on the CPU; 20.2 GB of checkpoint plus 20.97 GB), in a checkout of
-https://github.com/$repo at $version (docs/weight-conversion.md):
-
-  hf download thinkingmachines/Inkling-2-Mini --local-dir $dir/checkpoints/Inkling-2-Mini
-  hf download incoai/Inkling-2-Mini-DFlash2 --revision 4f9088ea66c21f2b99ed657d1941c306b03e84d2 \\
-    --local-dir $dir/checkpoints/Inkling-2-Mini-DFlash2
-  python3 -m tools.convert --model $dir/checkpoints/Inkling-2-Mini --recipe inkling2_mini \\
-    --components text,mtp,vision,dflash2 --source dflash2=$dir/checkpoints/Inkling-2-Mini-DFlash2 \\
-    --device cpu --name inkling-2-mini --out $dir/models/$model/$artifact
-EOF
-fi
 cat <<EOF
 
 capy-flash $version is ready. Serve $model with:
@@ -240,8 +257,7 @@ $( case "$model" in 27b|27b-16gb) echo "
 (images: $dir/current/$launcher $dir/models/$model/$artifact --vision --vision-device 1 --max-vision-tokens 4096)
 (up to 1,048,576 tokens with the KV cache in RAM: NINFER_MAX_CONTEXT=1048576 $dir/current/$launcher $dir/models/$model/$artifact --kv-capacity 1048576 --kv-ram-active)" ;;
   inkling2-mini) echo "
-(images: NINFER_VISION=1 $dir/current/$launcher $dir/models/$model/$artifact; the artifact must carry the
- vision component, and the launcher then reserves 196,608 tokens of context for the tower's ~1 GiB per board)
+(this download is text only; for images run bash ./install.sh --model inkling2-mini-vision from a source checkout)
 (both drafters are on, same text; the DSpark drafter alone: NINFER_DRAFTER=1 $dir/current/$launcher $dir/models/$model/$artifact)
 (no drafter: NINFER_DRAFTER=0 $dir/current/$launcher $dir/models/$model/$artifact)
 (LoopCD, opt-in for agentic coding, 229,376 tokens of context: NINFER_LOOPCD=1 $dir/current/$launcher $dir/models/$model/$artifact)

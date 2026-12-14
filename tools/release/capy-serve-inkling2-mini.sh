@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Inkling 2 Mini launcher for the release tarball: capy-serve-inkling2-mini.sh <artifact> [server flags...]
+# Inkling 2 Mini launcher: capy-serve-inkling2-mini.sh [artifact] [server flags...]
 # Two 16 GB sm_120 boards in tensor parallel (no P2P needed): text, and images with NINFER_VISION=1,
 # one request at a time (more requests queue), 253,952-token context. Environment overrides, as in
 # the other launchers:
 #   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1)
-#   NINFER_VISION=1 turns images on (--vision); --vision after the artifact does the same, as on
-#   the other launchers. The artifact must carry the `vision` component, and the tower's ~1 GiB per
+#   NINFER_VISION=1 turns images on; the last --vision/--no-vision flag wins. When no artifact is
+#   given the launcher chooses the installed model under NINFER_INSTALL_DIR (default: the parent
+#   of the release directory, or ~/capy-flash with NINFER_SERVE pointing to a source build).
+#   The artifact must carry the `vision` component, and the tower's ~1 GiB per
 #   board is taken from the context: unless NINFER_MAX_CONTEXT is set, the launcher then reserves
 #   196608 tokens (163840 with LoopCD and both drafters). Images are capped at --max-vision-tokens
 #   4096 (the model's ceiling) and refused past it, never resized.
@@ -41,9 +43,39 @@
 # Extra flags are appended and win over these. Run it under a supervisor that restarts on a
 # non-zero exit: the server exits with status 2 once the Engine fails (docs/serving/endpoints.md).
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-[ $# -ge 1 ] || { echo "usage: $0 <artifact> [server flags...]" >&2; exit 2; }
-artifact=$1; shift
+here=$(cd -P "$(dirname "$0")" && pwd)
+server=${NINFER_SERVE:-"$here/bin/ninfer-serve"}
+install=$(dirname "$here")
+if [ -n "${NINFER_SERVE:-}" ]; then install=$HOME/capy-flash; fi
+install=${NINFER_INSTALL_DIR:-"$install"}
+artifact=
+if [ $# -gt 0 ] && [[ $1 != --* && $1 != -h ]]; then artifact=$1; shift; fi
+if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
+  echo "usage: $0 [artifact] [server flags...]"
+  exit 0
+fi
+
+images_on=${NINFER_VISION:-0}
+requested_limit=0
+for arg in "$@"; do
+  case $arg in
+    --vision) images_on=1 ;;
+    --no-vision) images_on=0 ;;
+    --max-vision-tokens) requested_limit=1 ;;
+  esac
+done
+if [ -z "$artifact" ]; then
+  artifact=$install/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer
+  if [ "$images_on" = 1 ]; then
+    artifact=${artifact%.ninfer}-vision.ninfer
+    if [ ! -f "$artifact" ]; then
+      printf '%s: missing vision artifact %s\nBuild it from the capy-flash checkout:\n  bash ./install.sh --model inkling2-mini-vision --dir %q\n' \
+        "$0" "$artifact" "$install" >&2
+      exit 2
+    fi
+  fi
+fi
+printf '%s: using artifact %s\n' "$0" "$artifact" >&2
 devices=${NINFER_DEVICES:-0,1}
 case $devices in
   *,*) parallel=(--tp 2 --devices "$devices") ;;
@@ -89,23 +121,8 @@ case ${NINFER_DRAFTER:-auto} in
   0) drafter=() ;;
   *) echo "$0: NINFER_DRAFTER takes auto, 1, mtp, dflash2 or 0 (got ${NINFER_DRAFTER})" >&2; exit 2 ;;
 esac
-# --vision after the artifact is enough, as on the other launchers; the context default follows
-# whether images are actually on (a trailing --no-vision or --vision wins over NINFER_VISION).
-requested_vision=0
-requested_no_vision=0
-requested_limit=0
-for arg in "$@"; do
-  case $arg in
-    --vision) requested_vision=1 ;;
-    --no-vision) requested_no_vision=1 ;;
-    --max-vision-tokens) requested_limit=1 ;;
-  esac
-done
-images_on=${NINFER_VISION:-0}
-[ "$requested_vision" = 1 ] && images_on=1
-[ "$requested_no_vision" = 1 ] && images_on=0
 vision=()
-if [ "$images_on" = 1 ] && [ "${NINFER_VISION:-0}" = 1 ] && [ "$requested_no_vision" = 0 ]; then
+if [ "$images_on" = 1 ]; then
   vision=(--vision)
 fi
 if [ "$images_on" = 1 ] && [ "$requested_limit" = 0 ]; then vision+=(--max-vision-tokens 4096); fi
@@ -125,7 +142,7 @@ if [ "${NINFER_LOOPCD:-0}" = 1 ]; then
   fi
 fi
 export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$here/bin/ninfer-serve" "$artifact" "${parallel[@]}" "${drafter[@]}" "${vision[@]}" "${loopcd[@]}" \
+exec "$server" "$artifact" "${parallel[@]}" "${drafter[@]}" "${vision[@]}" "${loopcd[@]}" \
   --host "${NINFER_HOST:-127.0.0.1}" --port "${NINFER_PORT:-8080}" \
   --max-context "$context" --prefill-chunk "${NINFER_PREFILL_CHUNK:-4096}" --embedding-host \
   --model-id "${NINFER_MODEL_ID:-inkling-2-mini}" "$@"
