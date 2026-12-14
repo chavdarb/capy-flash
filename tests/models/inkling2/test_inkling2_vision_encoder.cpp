@@ -139,14 +139,24 @@ std::vector<float> promote_bf16(const std::vector<std::uint8_t>& bits) {
     return out;
 }
 
-std::vector<float> promote_f64(const std::vector<std::uint8_t>& bytes) {
-    std::vector<float> out(bytes.size() / 8);
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        double value;
-        std::memcpy(&value, bytes.data() + i * 8, sizeof(value));
-        out[i] = float(value);
+// ||bf16 - f64|| / ||f64|| staying in double for both sides, so the accuracy-bound comparison is
+// exactly the quantity test_inkling2_npz_reader re-derives from the FP64 oracle (the manifest
+// acceptance statistic), not a float-narrowed approximation of it.
+double rel_l2_bf16_f64(const std::vector<std::uint8_t>& bf16_bits,
+                       const std::vector<std::uint8_t>& f64_bytes) {
+    if (bf16_bits.size() / 2 != f64_bytes.size() / 8) { return 1.0; }
+    const std::size_t n = bf16_bits.size() / 2;
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double a = double(bf16_to_f32(std::uint16_t(bf16_bits[i * 2]) |
+                                            (std::uint16_t(bf16_bits[i * 2 + 1]) << 8U)));
+        double b;
+        std::memcpy(&b, f64_bytes.data() + i * 8, sizeof(b));
+        const double d = a - b;
+        num += d * d;
+        den += b * b;
     }
-    return out;
+    return den == 0.0 ? (num == 0.0 ? 0.0 : 1.0) : std::sqrt(num) / std::sqrt(den);
 }
 
 // The tower's materialized stages, copied to the host as they are produced.
@@ -342,7 +352,7 @@ int main(int argc, char** argv) {
         if (oracle.shape != std::vector<std::int64_t>{kMerged, kHidden}) {
             fail("the FP64 oracle is not float64 [36, 2304]");
         }
-        const double distance = rel_l2(promote_bf16(merged->second), promote_f64(oracle.bytes));
+        const double distance = rel_l2_bf16_f64(merged->second, oracle.bytes);
         if (!(distance <= kMergedRelL2Bound)) {
             fail("merged rel L2 " + std::to_string(distance) + " exceeds the accuracy bound " +
                  std::to_string(kMergedRelL2Bound));

@@ -90,7 +90,7 @@ std::size_t projection_scratch(const VisionLinearParameters& p, std::int32_t min
 }
 
 TowerLayout build_layout(const VisionConfig& config, const VisionParameters& parameters,
-                         std::uint32_t patches64, std::uint32_t merged64) {
+                         std::uint64_t patches64, std::uint64_t merged64) {
     if (parameters.layers.empty()) {
         throw std::invalid_argument("vision tower needs at least one layer");
     }

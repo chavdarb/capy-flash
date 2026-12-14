@@ -8,7 +8,10 @@
 // to inflate or fails its CRC, a truncated or mis-sized file, fortran order, a data descriptor or
 // an encrypted member, a shape that disagrees with the stored byte count - throw
 // std::runtime_error by name, the house test style. Qualified by test_inkling2_npz_reader
-// against all 103 fixtures.
+// against all 103 fixtures. Limitation: no ZIP64 support (member counts and offsets are parsed
+// as 16/32 bit, EOCD scan is the classic 66 + 65535 window). The committed fixtures are far below
+// the ZIP64 threshold; a container past it would hit the boundary checks of the central-directory
+// walk and throw a named refusal, never a mis-parse (sizes are validated before every read).
 
 #include <zlib.h>
 

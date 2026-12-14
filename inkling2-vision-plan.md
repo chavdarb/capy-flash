@@ -225,7 +225,9 @@ payloads are freed after encode. Startup plan (max merged extent from `--max-vis
   `gamma[D]` BF16 broadcast over columns; per element `x ← bf16(f32(x) + f32(bf16(f32(γ)·f32(update))))`
   (D5 double rounding). FP64 naive oracle; unbounded D, T.
 - **`rope` new mode (rope.h doc + kernel):** Vision axial 2-D: `head_dim = rotary_dim = 64`,
-  positions `[T,2]`; pairs 0..15 axis 0, 16..31 axis 1; `φ = pos · θ^(−2·(i%16)/32)`;
+  positions `[T,2]` = (height, width); **width pairs 0..15, height pairs 16..31** (committed
+  `rope.h` contract, oracle `cat([freq_w, freq_h]).repeat_interleave(2)`);
+  `φ = pos · θ^(−2·(i%16)/32)`;
   interleaved rotation over the full 64 dims; FP32 math, one BF16 round; CLS row uses position
   (0,0) → identity handled by positions, not a kernel special case. Registered geometry 16 heads.
 - **`packed_softmax_attention`:** add D=64/Hq=Hkv=16 registration, scale `1/√64`, equal segments per
