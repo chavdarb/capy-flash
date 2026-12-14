@@ -25,8 +25,9 @@ fixture), M6 tower forward + name-complete loader binding + splice hook (encoder
 splice tests registered behind artifact env gates, 77-skip; a zlib npz reader qualifies all 103
 goldens on cpu), M7 program integration (session + admission + prefill splice wiring, both TP2
 handoffs, a generated `NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT`; committed `7298e163`+`7b84e5d6`,
-CPU-verified 88/88; review found C1/C2/C3 — C1 fixed in `be0e23ad` and mutation-controlled on the
-GPU, C2/C3 plus I1/I5 in fix) and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
+CPU-verified 88/88; review found C1/C2/C3 — C1 fixed in `be0e23ad`, C2/C3/I1/I5 fixed in
+`a14ba330` and verified on the GPU incl. the session test on the real artifact at both tp2
+placements) and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
 D=64 profiles with named kernel-pending throws) plus their qualification suites; each step was
 reviewed by a separate reviewer (all Critical/Important findings fixed). An **independent review**
 (2026-12-14) of the plan against the issue and the code raised two release blockers now reconciled in
@@ -94,6 +95,13 @@ ninfer_gpu_memory`); one model and one tower at a time; one uninterrupted block.
    softmax_attention / scaled_residual_add / vision_pos_embed / linear_bias suites. *In flight.*
 2. **M6 encoder parity** on the real artifact: 12 stages ≤ 2e-3 rel, merged ≤ 1.2801e-2; record
    per-stage numbers (embed and attn are the sensitive stages).
+   *Landed:* the session test now runs on the real artifact at both tp2 placements, so the tower
+   encode path executes; its numerics are still the encoder test's evidence (in flight). Residual
+   risks: tp1 with the real 20.97 GB artifact aborts on cudaMalloc (tp1 is for artifacts that fit;
+   the synthetic artifact is the tp1 fixture); a splice payload of arbitrary extreme BF16 values
+   can trap the synthetic model's MoE kernels (pre-existing value sensitivity; the test now uses
+   pinned moderate magnitudes and the real-tower run does not trap); no end-to-end straddle
+   through Program::Execution exists until M8's acquisition path.
 3. **Splice + M7 session e2e**: synthetic splice; session on the real artifact at `--vision-device`
    1 and 0 (straddle, payload release, both-rank rows); fold the M7 review findings.
 4. **M7b image-aware prefix identity**: digest+grid+span in request and resident identity; frontiers
