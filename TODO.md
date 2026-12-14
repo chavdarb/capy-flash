@@ -15,8 +15,15 @@ questions). The detailed architecture, code structure, APIs and test-gated steps
 [`notes/vision-baselines/`](notes/vision-baselines/). Per `AGENTS.md` these are temporary plans for
 active work: keep them current, remove them when the work is completed or abandoned.
 
-Status: **exploration branch, no code yet.** The Issue is not filed; per `CONTRIBUTING.md` the
-direction and ownership model need maintainer confirmation before this becomes a PR.
+Status: **implementation branch.** M0 goldens (`tools/inkling2_vision`, 53 fixtures, `--verify`
+bit-exact), M1 converter + synthetic tower (107-pass convert suite), M2 config parse (CPU suite,
+Engine guard still closed), and M4 ops routes (`scaled_residual_add` complete; rope and packed
+attention register the D=64 profiles with named kernel-pending throws) plus their qualification
+suites are committed; each step was reviewed by a separate reviewer (all Critical/Important
+findings fixed or in review). Remaining: M3 host tables, M5 processor, the two D=64 kernels,
+M6 tower + splice, M7 program, M8 serving, M9 docs, and every GPU qualification in the deferred
+window. The Issue is not filed; per `CONTRIBUTING.md` the direction and ownership model need
+maintainer confirmation before this becomes a PR.
 
 ## Milestones
 
