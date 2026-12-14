@@ -44,6 +44,22 @@ PROCESSOR = {
     "image_token": "<|image|>",
     "processor_class": "Inkling2Processor",
 }
+# What a config.json re-saved by transformers adds to the tower's own members. The engine reads none
+# of them and refuses a member it does not know, so the converter stores only its contract; a member
+# that names the tower's mathematics (num_channels, hidden_act, intermediate_size) or spells a stored
+# member upstream's way (patch_size, spatial_merge_size) is refused when its value disagrees, and
+# rope_parameters is stored only when it is an object.
+UPSTREAM = {
+    "num_channels": 3,
+    "hidden_act": "gelu",
+    "intermediate_size": H * 4,
+    "attention_dropout": 0.0,
+    "layer_scale_init_value": 1.0,
+    "initializer_range": 0.02,
+    "rope_parameters": None,
+    "patch_size": VISION["native_patch_size"],
+    "spatial_merge_size": VISION["adapter_merge_size"],
+}
 
 
 def _config(**text_overrides):
@@ -253,6 +269,7 @@ def test_conversion_writes_the_stored_words_without_fusion(tmp_path):
 
 def test_vision_config_and_processor_resource_are_component_members(tmp_path):
     config = _config()
+    config["vision_config"].update(UPSTREAM)  # the members a config.json re-saved by transformers adds
     source_dir = tmp_path / "source"
     with _checkpoint(source_dir, config, {**_text_tensors(), **_tower(VISION)}) as source:
         model = build_model(source, components=("text", "vision"))
@@ -264,7 +281,7 @@ def test_vision_config_and_processor_resource_are_component_members(tmp_path):
         directory = artifact.directory
         vision = directory.components["vision"]
         assert vision["target"] == "text"
-        assert vision["config"] == {"model_type": "inkling2_vision", **VISION}
+        assert vision["config"] == {"model_type": "inkling2_vision", **VISION, "mlp_ratio": 4}
         assert type(vision["config"]["mlp_ratio"]) is int  # the engine reads an integer member
         assert vision["resources"] == {"processor_config.json": "resource/vision/processor_config.json"}
         assert json.loads(artifact.read_object("resource/vision/processor_config.json")) == PROCESSOR
@@ -339,6 +356,16 @@ def test_biased_projector_is_refused(tmp_path):
         ({"posemb_grid_size": 0}, "posemb_grid_size"),
         ({"hidden_size": H + 1}, "multiple of the attention heads"),
         ({"mlp_ratio": 4.5}, "mlp_ratio"),
+        ({"layer_norm_eps": 0}, "layer_norm_eps"),
+        ({"layer_norm_eps": -1}, "layer_norm_eps"),
+        ({"layer_norm_eps": "1e-5"}, "layer_norm_eps"),
+        ({"num_channels": 4}, "num_channels"),
+        ({"hidden_act": "gelu_new"}, "hidden_act"),
+        ({"intermediate_size": H * 4 + 1}, "intermediate_size"),
+        ({"patch_size": 3}, "patch_size"),
+        ({"spatial_merge_size": 3}, "spatial_merge_size"),
+        ({"rope_scaling": {"rope_type": "axial"}}, "rope_scaling"),
+        ({"rope_parameters": "axial"}, "rope_parameters"),
     ],
 )
 def test_vision_config_refuses_a_tower_it_cannot_store(change, message):
@@ -346,3 +373,29 @@ def test_vision_config_refuses_a_tower_it_cannot_store(change, message):
     config["vision_config"].update(change)
     with pytest.raises(ValueError, match=message):
         vision_config(config, config["text_config"])
+
+
+def test_vision_config_refuses_a_layer_norm_epsilon_it_does_not_read():
+    config = _config()
+    config["vision_config"].pop("layer_norm_eps")
+    with pytest.raises(ValueError, match="layer_norm_eps"):
+        vision_config(config, config["text_config"])
+
+
+def test_a_re_saved_checkpoint_config_stores_only_the_engine_contract():
+    """The 13 members the engine reads, with the upstream members a re-saved config adds dropped."""
+    config = _config()
+    config["vision_config"].update(UPSTREAM)
+    stored = vision_config(config, config["text_config"])
+    assert stored == {**VISION, "mlp_ratio": 4}  # dict equality: the same keys, so no extra member
+    assert set(stored) == set(VISION)
+    assert type(stored["mlp_ratio"]) is int
+    assert type(stored["layer_norm_eps"]) is float  # the checkpoint's own real value
+
+
+def test_a_rope_parameters_object_survives_the_stored_config():
+    config = _config()
+    config["vision_config"].update({**UPSTREAM, "rope_parameters": {"rope_theta": 50000.0}})
+    stored = vision_config(config, config["text_config"])
+    assert stored["rope_parameters"] == {"rope_theta": 50000.0}
+    assert set(stored) == set(VISION) | {"rope_parameters"}

@@ -32,6 +32,8 @@ their biases, two layer scales and a biased MLP, and the two-matrix bias-free me
 (model.visual.proj_in and proj_out). The tower is built from the transformers
 Inkling2VisionModel class, so its names, shapes and dtype are the reference's; the directory is reloaded once more
 with Inkling2LoopForConditionalGeneration and every vision parameter must equal the generator's BF16-rounded value.
+Its defaults are the released head geometry the engine registers, --vision-heads 16 of --vision-hidden 1024 for
+head_dim 64; only that geometry passes the guard, so the generated tower always loads.
 """
 
 from __future__ import annotations
@@ -474,9 +476,9 @@ def main():
     p.add_argument("--experts", type=int, default=16)
     p.add_argument("--topk", type=int, default=16)
     p.add_argument("--inter", type=int, default=256)
-    p.add_argument("--vision-hidden", type=int, default=256, help="image tower width (heads 4 x head_dim 64)")
+    p.add_argument("--vision-hidden", type=int, default=1024, help="image tower width (heads 16 x head_dim 64)")
     p.add_argument("--vision-layers", type=int, default=2)
-    p.add_argument("--vision-heads", type=int, default=4)
+    p.add_argument("--vision-heads", type=int, default=16)
     p.add_argument("--vision-posemb", type=int, default=8, help="image position interpolation grid, per side")
     p.add_argument("--vision-proj", type=int, default=512, help="image projector hidden width")
     p.add_argument("--tokens", type=int, default=256, help="length of the test sequence written to tokens.txt")
@@ -484,6 +486,11 @@ def main():
     for k, v in KNOBS.items():
         p.add_argument("--" + k.replace("_", "-"), type=float, default=v, help="conditioning knob")
     a = p.parse_args()
+    if a.vision_heads != 16 or a.vision_hidden != a.vision_heads * 64:
+        p.error(
+            "--vision-heads/--vision-hidden must be the registered tower geometry: "
+            "16 heads of head_dim 64 (hidden 1024)"
+        )
     KNOBS.update({k: getattr(a, k) for k in KNOBS})
     inkref.set_threads(a.threads)
     t0 = time.time()

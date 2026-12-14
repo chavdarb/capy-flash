@@ -51,6 +51,11 @@ checkpoint names map as follows (``E`` is ``model.visual.backbone`` and ``A`` is
 - ``model.visual.{proj_in,proj_out}.weight`` to ``vision/merger/fc{1,2}``; ``projector_bias``
   must be false and merger biases in the checkpoint are refused (only the bias-free projector
   exists in a released checkpoint). ``mlp_ratio`` is validated integral and stored as an integer.
+  The stored config is the engine's contract and nothing else: ``model_type``, the members the
+  engine reads and ``rope_parameters`` when the checkpoint carries an object. A ``config.json``
+  re-saved by transformers adds members the tower never reads; one whose value would change the
+  mathematics or contradict a stored member is refused, the rest are dropped, because the engine
+  refuses an unknown member.
 - The image processor's ``processor_config.json`` is a resource of the component.
 """
 
@@ -58,6 +63,7 @@ from __future__ import annotations
 
 from functools import cache
 import json
+from math import isfinite
 from pathlib import Path
 import struct
 from typing import Mapping
@@ -158,7 +164,15 @@ def global_layer(layer: int) -> bool:
 
 
 def vision_config(source: dict, text: dict) -> dict:
-    """The checkpoint's vision_config with the tower's model type; the engine checks every member."""
+    """The checkpoint's vision_config as the config the engine reads, and nothing else.
+
+    The engine refuses an unknown member, and a ``config.json`` re-saved by transformers adds members
+    the tower does not read, so the stored config is the contract: ``model_type``, the members the
+    engine requires (``mlp_ratio`` as the integer it reads, ``layer_norm_eps`` as a positive real),
+    the ``projector_bias`` member the engine accepts absent or false, and ``rope_parameters`` only
+    when the checkpoint carries an object. A dropped member whose value would change the tower's
+    mathematics or contradict a stored member is refused first; the engine checks what is stored.
+    """
     raw = source.get("vision_config")
     if not isinstance(raw, dict):
         raise ValueError("vision: the checkpoint has no vision_config")
@@ -170,6 +184,7 @@ def vision_config(source: dict, text: dict) -> dict:
         raise ValueError("vision.projector_bias: expected a boolean")
     if raw["projector_bias"]:
         raise ValueError("vision.projector_bias: only the bias-free projector is supported")
+    config = {"model_type": VISION_MODEL_TYPE}
     for key in (
         "hidden_size",
         "num_hidden_layers",
@@ -184,14 +199,40 @@ def vision_config(source: dict, text: dict) -> dict:
         value = raw.get(key)
         if type(value) is not int or value <= 0:
             raise ValueError(f"vision.{key}: expected a positive integer")
-    if raw["hidden_size"] % raw["num_attention_heads"]:
+        config[key] = value
+    if config["hidden_size"] % config["num_attention_heads"]:
         raise ValueError("vision: the hidden size is not a multiple of the attention heads")
     ratio = raw.get("mlp_ratio")
     if (type(ratio) is not int and type(ratio) is not float) or ratio <= 0 or int(ratio) != ratio:
         raise ValueError("vision.mlp_ratio: expected a positive integer")
-    config = {"model_type": VISION_MODEL_TYPE}
-    config.update({key: value for key, value in raw.items() if key != "model_type"})
+    eps = raw.get("layer_norm_eps")
+    if (type(eps) is not int and type(eps) is not float) or not isfinite(eps) or eps <= 0:
+        raise ValueError("vision.layer_norm_eps: expected a positive real value")
     config["mlp_ratio"] = int(ratio)  # integrality is proven above; the engine reads an integer
+    config["layer_norm_eps"] = eps
+    config["projector_bias"] = False  # proven above; the engine accepts the member or none of it
+    # The upstream members that name this tower's mathematics, or name a stored member under the
+    # upstream spelling: none is stored, and a different value is a different tower or a config that
+    # disagrees with itself, so each is refused when present before the rest are dropped.
+    for key, expected in (
+        ("num_channels", 3),
+        ("hidden_act", "gelu"),
+        ("intermediate_size", config["hidden_size"] * config["mlp_ratio"]),
+        ("patch_size", config["native_patch_size"]),
+        ("spatial_merge_size", config["adapter_merge_size"]),
+    ):
+        if key in raw and raw[key] != expected:
+            raise ValueError(f"vision.{key}: expected {expected!r}, got {raw[key]!r}")
+    # The RoPE base of the old spelling belongs to a member the engine does not read, so storing it
+    # would silently move the tower back to the reference's default base.
+    if raw.get("rope_scaling") is not None:
+        raise ValueError("vision.rope_scaling: the tower's RoPE belongs in rope_parameters")
+    rope = raw.get("rope_parameters")
+    if rope is None:
+        return config  # the reference's own default: the axial type with theta 10000
+    if not isinstance(rope, dict):
+        raise ValueError("vision.rope_parameters: expected an object")
+    config["rope_parameters"] = dict(rope)
     return config
 
 
