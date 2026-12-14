@@ -31,10 +31,12 @@ placements), D=64 rope/packed attention + fused-bias linear (`e7b31983`; first r
 merged bound passed 1.0180e-2, 7/12 stages failed the original 2e-3 golden-parity gate, which sits
 inside the reference's own BF16 spread at attn and does not discriminate the FP32-prob variant — the
 criterion was then re-based on per-stage FP64 references: 11/11 stages pass and the tower test is
-green) and M4 ops routes. A second review session found one real semantic defect — the tower fused
+green) and M4 ops routes. A second review session found one real semantic defect — the Op fused
 the interpolated position embedding into the residual add while the oracle rounds it to BF16 first
-(R10 in plan §5) — fixed in the Op contract and all three kernel routes, with a cancellation fixture
-that rejects the fused form; the tower's `embed` distance to the golden drops 8.73e-4 → 7.74e-5 (`scaled_residual_add` complete; rope and packed attention register the
+(R10 in plan §5). It was a regression from the 2026-07-17 numerical audit `a10e568f`, which removed
+the cast from all three routes and rewrote the Op contract and its test oracle together; `4f42fe54`
+restores both and adds a cancellation fixture that rejects the fused form. The tower's `embed`
+distance to the golden drops 8.73e-4 → 7.74e-5; Qwen's token-level vision suites are the merge gate (`scaled_residual_add` complete; rope and packed attention register the
 D=64 profiles with named kernel-pending throws) plus their qualification suites; each step was
 reviewed by a separate reviewer (all Critical/Important findings fixed). An **independent review**
 (2026-12-14) of the plan against the issue and the code raised two release blockers now reconciled in
