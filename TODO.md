@@ -38,6 +38,16 @@ two numerics fixes, M7b identity, M8 serving (incl. `count_tokens`), M9 docs, an
 qualification in the deferred window. The Issue is not filed; per `CONTRIBUTING.md` the direction
 and ownership model need maintainer confirmation before this becomes a PR.
 
+Assets recovered from `/tmp` (2026-12-14, moved to durable storage): the **real Inkling 2 Mini
+checkpoint** is at `/data/models/inkling-2-mini-weights/` (1244 text tensors, hidden 2304, with
+mtp/tokenizer/processor_config) and a real-model conversion is at
+`/data/models/artifacts/inkling2-real-65k.ninfer`. The artifact's **text** component is current;
+its **vision** component predates the M1 contract (fused `attention/qkv`, 330 bindings) and must be
+reconverted with the current converter (text from the checkpoint, tower from
+`/data/models/inkling-2-mini-vision-encoder`) before any `--vision` load. So M10's real-checkpoint
+gates are runnable in the GPU window (the earlier "checkpoint absent" premise is void); real-tower
+evidence remains unqualified until then.
+
 ## Milestones
 
 - [x] **0. Reference capture.** Done — three evaluations under
@@ -91,7 +101,9 @@ and ownership model need maintainer confirmation before this becomes a PR.
       removed (no fallback branches left behind).
 - [ ] **8. Verification.** Tower parity vs upstream `Inkling2VisionModel` on real image shapes;
       end-to-end greedy image answers vs upstream Transformers on representative screenshots (issue
-      requirement; the real checkpoint is absent here, so report it unverified if still unavailable);
+      requirement; the real checkpoint is now at `/data/models/inkling-2-mini-weights`, so this gate
+      is runnable in the GPU window — reconvert first, the recovered artifact's vision component is
+      stale);
       text-only path **bit-identical** with Vision off **and** enabled (exact comparison + greedy gate
       `tools/tp2/gate.sh`); production-path run at the accepted maximum (2560×2560, 16,385 attention
       rows); no-GPU tests registered in `tests/cmake/TestLabels.cmake` (`cpu` label); measured vision
