@@ -22,6 +22,16 @@ ninfer_add_test(ninfer_inkling2_vision_control_tables_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_runtime ninfer_inkling2_frontend)
 
+# The Vision host image path (M5): magic-byte format gate with named refusals, the house decoder
+# (PNG/JPEG/WebP), the payload of the committed PNG fixture bit-exact against the M0 golden pixels
+# (tests/fixtures/inkling2/images/, provenance in the test header), the lossless-WebP and JPEG
+# decode paths, the per-item 4096-token cap as reject (D7), the video refusal handoff (D6) and the
+# processor_config.json cross-check against VisionConfig. CPU only.
+ninfer_add_test(ninfer_inkling2_vision_image_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_image.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_inkling2_frontend)
+
 # Tensor-parallel placement of every logical parameter of the released and the synthetic
 # geometry (CPU only).
 ninfer_add_test(ninfer_inkling2_shard_map_test

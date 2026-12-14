@@ -7,6 +7,7 @@ add_library(ninfer_inkling2_frontend STATIC
   "${CMAKE_CURRENT_LIST_DIR}/frontend/output_parser.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/output_session.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/processor.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/image.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/prompt_layout.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/frontend.cpp"
 )
@@ -14,3 +15,5 @@ ninfer_internal_includes(ninfer_inkling2_frontend)
 # Fine Unicode categories of the o200k pre-tokenization come from utf8proc directly.
 target_include_directories(ninfer_inkling2_frontend PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(ninfer_inkling2_frontend PUBLIC ninfer_text ninfer_jinja ninfer::json)
+# The request-side image path (frontend/image.cpp) decodes through the house FFmpeg primitive.
+target_link_libraries(ninfer_inkling2_frontend PUBLIC ninfer_media_decode)

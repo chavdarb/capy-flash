@@ -69,8 +69,10 @@ inline constexpr std::int32_t kPadLevel = -1;
     return (static_cast<float>(level) - 127.5F) / 127.5F;
 }
 
-// One FP32 to bfloat16 bits (round-to-nearest, ties away): the single rounding of the processor's
-// FP32 pixels to the tower's dtype (`modeling_inkling2.py:1687`).
+// One FP32 to bfloat16 bits (round-to-nearest, ties-to-even: same bits as torch's FP32->BF16):
+// the single rounding of the processor's FP32 pixels to the tower's dtype
+// (`modeling_inkling2.py:1687`). Midpoints occur in this domain - the M0 norm table's level-127
+// analysis is one - so the tie rule is part of the contract, not a detail.
 [[nodiscard]] std::uint16_t to_bf16(float value) noexcept;
 
 // The tile size in pixels: merge_size native patches of patch_size each (40 on the released tower).

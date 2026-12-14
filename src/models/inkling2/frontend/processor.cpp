@@ -33,8 +33,10 @@ std::uint32_t ceil_div(std::uint32_t value, std::uint32_t divisor) {
 } // namespace
 
 std::uint16_t to_bf16(float value) noexcept {
-    // Round-to-nearest, ties away from zero: the same 16-bit result as torch's one BF16 round of
-    // the FP32 pixels, which norm_table.npz records for all 257 normalization outputs.
+    // Round-to-nearest, ties-to-even (same bits as torch's FP32->BF16): the one BF16 round of the
+    // FP32 pixels that norm_table.npz records for all 257 normalization outputs. The tie-up bias
+    // of the +0x7FFF add is cancelled by the lsb term; a ties-away form would differ at the
+    // midpoints the table's level-127 analysis pins.
     const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
     return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
 }
@@ -99,12 +101,18 @@ PreparedPatches prepare_image(const VisionConfig& config, const RgbImage& image)
         for (std::uint32_t tile_col = 0; tile_col < grid.width; ++tile_col) {
             for (std::uint32_t inner_row = 0; inner_row < merge; ++inner_row) {
                 for (std::uint32_t inner_col = 0; inner_col < merge; ++inner_col) {
-                    const std::uint32_t origin_y = tile_row * tile + inner_row * patch;
-                    const std::uint32_t origin_x = tile_col * tile + inner_col * patch;
+                    // The tile-to-pixel origins in 64 bits: a degenerate extreme grid (the whole
+                    // uint32 patch-row budget in one tile row) has origins past 2^32 pixels, and
+                    // a wrapping uint32 origin would silently misread source bytes. Every grid a
+                    // real payload can hold has the same values either way.
+                    const std::uint64_t origin_y =
+                        static_cast<std::uint64_t>(tile_row) * tile + inner_row * patch;
+                    const std::uint64_t origin_x =
+                        static_cast<std::uint64_t>(tile_col) * tile + inner_col * patch;
                     for (std::uint32_t y = 0; y < patch; ++y) {
-                        const std::uint32_t source_y = origin_y + y;
+                        const std::uint64_t source_y = origin_y + y;
                         for (std::uint32_t x = 0; x < patch; ++x) {
-                            const std::uint32_t source_x = origin_x + x;
+                            const std::uint64_t source_x = origin_x + x;
                             if (source_y < image.height && source_x < image.width) {
                                 const std::size_t at =
                                     (static_cast<std::size_t>(source_y) * image.width + source_x) *
