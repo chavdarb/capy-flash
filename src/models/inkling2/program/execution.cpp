@@ -592,7 +592,7 @@ public:
                                                          std::move(plan), vision_handoff_peak_);
     }
 
-    void release_vision_payloads(std::uint32_t lane) noexcept override {
+    void release_vision_payloads(std::uint32_t lane) override {
         if (lane < vision_.size() && vision_[lane] != nullptr) {
             vision_[lane]->release_encoded_payloads();
         }
@@ -938,12 +938,18 @@ private:
         // The splice of a Vision chunk (execution/forward.h VisualSplice, the M6 embed scatter):
         // the merged rows of the active item whose run overlaps [position, position + T), at
         // chunk-relative columns. A run that straddles the chunk boundary contributes only its
-        // rows inside the chunk; the rest stays in the handoff for the next chunk.
+        // rows inside the chunk; the rest stays in the handoff for the next chunk. The scatter
+        // reads those rows in place from the full handoff through its source row offset, so the
+        // non-contiguous slice of a straddle (which scatter refuses) is never built.
         exec::VisualSplice splice;
         std::vector<std::int32_t> splice_host_columns;
         std::int32_t splice_rows  = 0;
         std::int32_t splice_begin = 0;
         if (vision != nullptr && vision->control != nullptr) {
+            if (vision->embeddings[0].data == nullptr || vision->embeddings[0].ne[1] <= 0) {
+                throw std::invalid_argument(
+                    "Vision chunk names a control but carries no merged rows");
+            }
             const std::uint32_t run_end =
                 vision->run_begin + static_cast<std::uint32_t>(vision->embeddings[0].ne[1]);
             const std::uint32_t chunk_end = position + tokens.size();
@@ -957,6 +963,7 @@ private:
             splice_host_columns.resize(static_cast<std::size_t>(splice_rows));
             std::iota(splice_host_columns.begin(), splice_host_columns.end(),
                       static_cast<std::int32_t>(first - position));
+            splice.row_offset = splice_begin;
         } else {
             vision = nullptr;
         }
@@ -974,13 +981,20 @@ private:
             position_tensors[at(r)] = Tensor(positions_[at(r)]->p, DType::I32, {T});
             if (vision != nullptr) {
                 // Both ranks hold the same merged rows (the session copied them to the receiver);
-                // each scatters its own copy over its own column indices.
-                splice_columns_[at(r)]->copy_from_host(splice_host_columns.data(),
-                                                       splice_host_columns.size() * 4);
-                splice.embeddings[at(r)] =
-                    vision->embeddings[at(r)].slice(1, splice_begin, splice_rows);
+                // each scatters its own copy over its own column indices. The full handoff is
+                // passed (contiguous, whatever its width) and splice.row_offset selects this
+                // chunk's contiguous run of rows, so a straddling run never builds a sliced
+                // non-contiguous source.
+                const Tensor& rows = vision->embeddings[at(r)];
+                if (rows.data == nullptr ||
+                    static_cast<std::int64_t>(splice_begin) + splice_rows > rows.ne[1]) {
+                    throw std::logic_error("Vision chunk's merged rows do not cover its splice");
+                }
+                splice.embeddings[at(r)] = rows;
                 splice.columns[at(r)] =
                     Tensor(splice_columns_[at(r)]->p, DType::I32, {splice_rows});
+                splice_columns_[at(r)]->copy_from_host(splice_host_columns.data(),
+                                                       splice_host_columns.size() * 4);
             }
             ranks[at(r)] = {.config     = &rank_config_,
                             .parameters = parameters_[at(r)],
@@ -1537,16 +1551,21 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
     // registered 4096, the under-permission-only rule of frontend/image.h) and the dedicated
     // per-rank workspace sized for it: the encoding rank's region is the tower's encode peak
     // followed by the item handoff, the other rank's is the handoff alone
-    // (program/vision_prefill.h); both ranks allocate the encoder's capacity, plus the splice's
-    // column indices. All fixed bytes, beside the forward arena.
+    // (program/vision_prefill.h). The budget below reserves the encoder's capacity on both ranks
+    // (the receiver's actual region is smaller) plus one splice column buffer per rank. All fixed
+    // bytes, beside the forward arena.
     if (options.enable_vision) {
         const auto& model_config = parameters.model.config();
         if (!model_config.vision) {
             throw std::invalid_argument("--vision: the artifact has no vision component");
         }
-        const int tower_rank          = models::vision_rank(options);
+        const int tower_rank = models::vision_rank(options);
+        if (tower_rank < 0 || tower_rank >= tp) {
+            throw std::invalid_argument(
+                "--vision: the Vision tower is not resident on the configured vision rank");
+        }
         const exec::Parameters* tower = rank_parameters[static_cast<std::size_t>(tower_rank)];
-        if (tower_rank < 0 || tower_rank >= tp || tower == nullptr || !tower->vision) {
+        if (tower == nullptr || !tower->vision) {
             throw std::invalid_argument(
                 "--vision: the Vision tower is not resident on the configured vision rank");
         }

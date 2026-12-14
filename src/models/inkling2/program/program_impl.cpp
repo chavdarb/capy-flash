@@ -97,6 +97,13 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
     if (tokens.size() > plan_.layout.capacity) {
         throw std::invalid_argument("prompt exceeds configured context capacity");
     }
+    const PreparedPromptData& prepared = PreparedPromptAccess::view(prompt);
+    // TODO(M7b): an image-bearing prompt is not reuse-eligible (PreparedPromptData::
+    // reuse_eligible) because the identity is token ids only. M7b widens PromptIdentity with the
+    // image content digest, grid and placeholder span (kept after payload release), folds it into
+    // the prefix digests built below and into resident_matches/checkpoint, and re-enables the
+    // skip in vision_uses and the resident resume in inspect_admission for a full image match.
+    const bool reusable                 = prepared.reuse_eligible();
     auto base                           = std::make_unique<RequestBasePlanImpl>();
     runtime::RequestPlanSummary& out    = base->summary;
     out.prompt_tokens                   = static_cast<std::uint32_t>(tokens.size());
@@ -108,31 +115,27 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
                                       ? FinishReason::OutputLimit
                                       : FinishReason::ContextCapacity;
     out.prefix_reuse_path       = PrefixReusePath::Root;
-    out.publish_continuation    = plan_.layout.context_cache && options.allow_prefix_reuse &&
-                               PreparedPromptAccess::view(prompt).identity.reusable;
+    out.publish_continuation = plan_.layout.context_cache && options.allow_prefix_reuse && reusable;
     // A Vision prompt: the control plan and the cross-checks of its runs and payloads are built
     // here, before admission prices or the Engine schedules anything, and a request the model
     // cannot serve (no --vision Engine) is refused by name.
-    if (PreparedPromptAccess::view(prompt).has_media()) {
+    if (prepared.has_media()) {
         if (!plan_.layout.vision) {
             throw std::invalid_argument(
                 "the prompt carries images but the Engine was started without --vision");
         }
-        base->vision_plan = std::make_shared<const VisionPromptPlan>(
-            plan_prompt_vision(PreparedPromptAccess::view(prompt), plan_.layout.vision_config));
+        base->vision_plan = std::make_shared<const VisionPromptPlan>(plan_prompt_vision(
+            prepared, plan_.layout.vision_config, plan_.layout.vision_max_merged));
     }
     std::span<const VisionUseSpan> uses;
     std::optional<VisionPrefillPlan> root_vision;
     if (base->vision_plan) {
-        root_vision = vision_uses(PreparedPromptAccess::view(prompt), base->vision_plan, 0);
+        root_vision = vision_uses(prepared, base->vision_plan, 0);
         if (root_vision) { uses = root_vision->uses; }
     }
     out.service_work_quanta = service_work(out, uses);
     base->sampling          = options.sampling;
-    if (plan_.layout.context_cache && options.allow_prefix_reuse &&
-        PreparedPromptAccess::view(prompt).identity.reusable) {
-        base->digests = prefix_digests(tokens);
-    }
+    if (reusable) { base->digests = prefix_digests(tokens); }
     return RequestBasePlan(std::move(base));
 }
 
@@ -230,6 +233,10 @@ ProgramImpl::inspect_admission(const PreparedPrompt& prompt, const RequestBasePl
         return AdmissionCandidate(std::move(candidate));
     }
     // One resident sequence, consumed by the request that continues it.
+    // TODO(M7b): with an image-aware base identity (PreparedPromptData::reuse_eligible) this
+    // refusal narrows to a base whose image content digest, grid and placeholder span all match
+    // the resident's; until then a base carrying a Vision plan never resumes.
+    if (base.impl_->vision_plan) { return std::nullopt; }
     if (from_shared || retain_source || source == nullptr || !checkpoint ||
         base.impl_->digests.empty() || !resident_matches(*source) || !lane_free) {
         return std::nullopt;
@@ -499,8 +506,11 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
     const std::uint32_t index = Access::lane(sequence).value;
     const std::uint32_t nominal =
         std::min(plan_.layout.prefill_chunk, lane->prompt_tokens - lane->prefilled);
-    // The Vision session caps the chunk at the start of the next placeholder run: a chunk never
-    // splits an image (program/vision_prefill.h). A lane without one takes the nominal chunk.
+    // The Vision session caps the chunk at the start of the next item's placeholder run, so a
+    // chunk starts at most one item's encode. A run may still straddle the nominal chunk
+    // boundary: both chunks carry the active item's handoff and splice their own contiguous run
+    // of rows through the scatter's source row offset (program/vision_prefill.h,
+    // program/execution.cpp). A lane without one takes the nominal chunk.
     const std::uint32_t chunk = execution_->prefill_chunk_limit(index, lane->prefilled, nominal);
     const bool last           = lane->prefilled + chunk == lane->prompt_tokens;
     const auto begin          = Clock::now();

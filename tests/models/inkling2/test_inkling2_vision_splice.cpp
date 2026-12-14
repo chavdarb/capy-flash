@@ -2,10 +2,18 @@
 // merged tower rows replace the image placeholder columns after the embedding norm, written
 // exactly as the tower produced them - they bypass embed_norm, which is the route the M0 goldens
 // pin (tools/inkling2_vision/README.md answer (a)). The test runs one prefill block on a real
-// artifact twice with a synthetic merged block: with no splice it is the ordinary text call, and
-// with a splice every visual column of the "embed" tap equals the payload bits exactly and every
-// other column equals the unspliced run bit for bit. Two unspliced runs first pin the comparison
-// itself (the route is deterministic). CUDA device required; without an artifact it skips (77).
+// artifact with a synthetic merged block: with no splice it is the ordinary text call, and with a
+// splice every visual column of the "embed" tap equals the payload bits exactly and every other
+// column equals the unspliced run bit for bit. Two unspliced runs first pin the comparison itself
+// (the route is deterministic).
+//
+// A straddling image run (M7 review C2) is the second half: the same full handoff is spliced with
+// source row offset 0 and with offset > 0, and the offset case must equal the contiguous reference
+// (the same rows staged into a narrow source, offset 0) byte for byte, while the offset-0 control
+// differs (a mutation control for an implementation that ignored the offset). The chunk walk that
+// produces such a partial run through VisionPrefillSession::prepare_chunk is covered by
+// test_inkling2_vision_session on the same artifact. CUDA device required; without an artifact it
+// skips (77).
 //
 // The payload here is synthetic on purpose: this test qualifies the splice, not the tower, and
 // text-only weights suffice. The tower's own numbers are test_inkling2_vision_encoder.
@@ -22,6 +30,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -68,15 +77,17 @@ public:
 };
 
 // Deterministic pseudo-random BF16 bit patterns: the splice must copy them exactly, so no
-// numeric meaning is needed (and no rounding on either side can "fix" a difference).
+// numeric meaning is needed (and no rounding on either side can "fix" a difference). The exponent
+// is pinned to a moderate hidden-state magnitude (0x3d00: [1/32, 1/16)) so the downstream text
+// forward is not driven to extremes: an arbitrary-exponent payload made the synthetic model's MoE
+// route trap (a pre-existing kernel robustness issue, not this Op's copy path, and outside the
+// splice's scope), while the exact-copy checks are independent of magnitude.
 std::uint16_t payload_word(std::size_t index) {
     std::uint32_t x = static_cast<std::uint32_t>(index) * 2654435761U + 1013904223U;
     x ^= x >> 15U;
     x *= 2246822519U;
     x ^= x >> 13U;
-    const auto word = static_cast<std::uint16_t>(x >> 16U);
-    return (word & 0x7F80U) == 0x7F80U ? static_cast<std::uint16_t>(word & 0x7FFFU)
-                                       : word; // no Inf/NaN
+    return static_cast<std::uint16_t>(0x3d00U | ((x >> 16U) & 0x007FU));
 }
 
 } // namespace
@@ -154,9 +165,53 @@ int main(int argc, char** argv) {
         CUDA_CHECK(
             cudaMemcpy(columns_mem.p, columns.data(), columns.size() * 4, cudaMemcpyHostToDevice));
     }
-    const exec::VisualSplice visual{
-        .embeddings = {Tensor(payload_mem.p, DType::BF16, {hidden, kVisual}), {}},
-        .columns    = {Tensor(columns_mem.p, DType::I32, {kVisual}), {}},
+
+    // A chunk that covers only part of the run: prompt tokens [kChunkBegin, kChunkBegin + 3) are
+    // run rows [kOffset, kOffset + 3), at chunk-relative columns 0..2. The full handoff is passed
+    // and the source row offset selects those rows in place (the straddle of C2); the contiguous
+    // reference stages the same rows into a narrow source and splices it with offset 0.
+    constexpr std::int32_t kCopied     = 3;
+    constexpr std::int32_t kOffset     = 3;
+    constexpr std::int32_t kChunkBegin = kColumn + kOffset;
+    static_assert(kChunkBegin + kCopied <= kColumn + kVisual);
+    std::vector<std::int32_t> chunk_columns(static_cast<std::size_t>(kCopied));
+    for (std::int32_t v = 0; v < kCopied; ++v) { chunk_columns[std::size_t(v)] = v; }
+    DeviceBuffer chunk_columns_mem(chunk_columns.size() * 4);
+    CUDA_CHECK(cudaMemcpy(chunk_columns_mem.p, chunk_columns.data(), chunk_columns.size() * 4,
+                          cudaMemcpyHostToDevice));
+    std::vector<std::uint16_t> staged(static_cast<std::size_t>(hidden) * kCopied);
+    for (std::int32_t v = 0; v < kCopied; ++v) {
+        std::copy_n(payload.data() +
+                        static_cast<std::size_t>(kOffset + v) * static_cast<std::size_t>(hidden),
+                    hidden,
+                    staged.data() + static_cast<std::size_t>(v) * static_cast<std::size_t>(hidden));
+    }
+    DeviceBuffer staged_mem(staged.size() * 2);
+    CUDA_CHECK(cudaMemcpy(staged_mem.p, staged.data(), staged.size() * 2, cudaMemcpyHostToDevice));
+
+    const Tensor handoff(payload_mem.p, DType::BF16, {hidden, kVisual});
+    const Tensor full_columns(columns_mem.p, DType::I32, {kVisual});
+    const Tensor partial_columns(chunk_columns_mem.p, DType::I32, {kCopied});
+    const Tensor staged_rows(staged_mem.p, DType::BF16, {hidden, kCopied});
+    const exec::VisualSplice full{
+        .embeddings = {handoff, {}},
+        .columns    = {full_columns, {}},
+        .row_offset = 0,
+    };
+    const exec::VisualSplice partial{
+        .embeddings = {handoff, {}},
+        .columns    = {partial_columns, {}},
+        .row_offset = kOffset,
+    };
+    const exec::VisualSplice partial_head{
+        .embeddings = {handoff, {}},
+        .columns    = {partial_columns, {}},
+        .row_offset = 0,
+    };
+    const exec::VisualSplice contiguous_reference{
+        .embeddings = {staged_rows, {}},
+        .columns    = {partial_columns, {}},
+        .row_offset = 0,
     };
 
     const auto run = [&](const exec::VisualSplice* splice, EmbedTap& tap) {
@@ -177,50 +232,93 @@ int main(int argc, char** argv) {
         execution.primary().synchronize();
     };
 
-    EmbedTap plain, again, spliced;
+    EmbedTap plain, again, spliced, partial_tap, head_tap, reference_tap;
     run(nullptr, plain);
     run(nullptr, again);
-    run(&visual, spliced);
+    run(&full, spliced);
+    run(&partial, partial_tap);
+    run(&partial_head, head_tap);
+    run(&contiguous_reference, reference_tap);
 
     if (plain.bytes != again.bytes || plain.width != kTokens || plain.hidden != hidden) {
         fail("the unspliced embed tap is not reproducible");
     }
-    if (spliced.bytes.size() != plain.bytes.size() || spliced.hidden != hidden ||
-        spliced.width != kTokens) {
-        fail("the spliced embed tap has a different extent");
-        return 1;
+    for (const EmbedTap* tap : {&spliced, &partial_tap, &head_tap, &reference_tap}) {
+        if (tap->bytes.size() != plain.bytes.size() || tap->hidden != hidden ||
+            tap->width != kTokens) {
+            fail("a spliced embed tap has a different extent");
+            return 1;
+        }
     }
 
-    const auto column = [&](std::int32_t t) {
-        return reinterpret_cast<const std::uint16_t*>(spliced.bytes.data()) +
+    const auto column_of = [&](const EmbedTap& tap, std::int32_t t) {
+        return reinterpret_cast<const std::uint16_t*>(tap.bytes.data()) +
                std::size_t(t) * std::size_t(hidden);
     };
-    const auto plain_column = [&](std::int32_t t) {
-        return reinterpret_cast<const std::uint16_t*>(plain.bytes.data()) +
-               std::size_t(t) * std::size_t(hidden);
+    const auto row_of = [&](const std::vector<std::uint16_t>& rows, std::int32_t v) {
+        return rows.data() + std::size_t(v) * std::size_t(hidden);
     };
-    const auto* payload_rows = payload.data();
+    const auto matches = [&](const std::uint16_t* got, const std::uint16_t* want) {
+        return std::memcmp(got, want, std::size_t(hidden) * 2) == 0;
+    };
+
+    // The whole run at offset 0: every merged column is its payload row exactly (bypassing
+    // embed_norm) and every other column is the unspliced result.
     for (std::int32_t v = 0; v < kVisual; ++v) {
         const std::int32_t t = kColumn + v;
-        if (std::memcmp(column(t), payload_rows + std::size_t(v) * std::size_t(hidden),
-                        std::size_t(hidden) * 2) != 0) {
+        if (!matches(column_of(spliced, t), row_of(payload, v))) {
             fail("column " + std::to_string(t) +
                  " is not the merged row exactly: the splice must bypass embed_norm");
         }
-        if (std::memcmp(column(t), plain_column(t), std::size_t(hidden) * 2) == 0) {
+        if (matches(column_of(spliced, t), column_of(plain, t))) {
             fail("column " + std::to_string(t) + " equals the embedding it replaced");
         }
     }
     for (std::int32_t t = 0; t < kTokens; ++t) {
         if (t >= kColumn && t < kColumn + kVisual) { continue; }
-        if (std::memcmp(column(t), plain_column(t), std::size_t(hidden) * 2) != 0) {
-            fail("column " + std::to_string(t) + " changed with the splice");
+        if (!matches(column_of(spliced, t), column_of(plain, t))) {
+            fail("column " + std::to_string(t) + " changed with the full splice");
+        }
+    }
+
+    // The partial run at offset > 0: the copied chunk columns are run rows [offset, offset+3),
+    // not the handoff's first rows.
+    for (std::int32_t v = 0; v < kCopied; ++v) {
+        const std::int32_t t = v;
+        if (!matches(column_of(partial_tap, t), row_of(payload, kOffset + v))) {
+            fail("partial-splice column " + std::to_string(t) + " is not handoff row " +
+                 std::to_string(kOffset + v));
+        }
+        if (!matches(column_of(head_tap, t), row_of(payload, v))) {
+            fail("offset-0 control column " + std::to_string(t) + " is not handoff row " +
+                 std::to_string(v));
+        }
+        // Mutation control: a splice that ignored the row offset would equal the head rows.
+        if (matches(column_of(partial_tap, t), column_of(head_tap, t))) {
+            fail("partial-splice column " + std::to_string(t) +
+                 " is the offset-0 control's: the row offset was ignored");
+        }
+        if (!matches(column_of(partial_tap, t), row_of(staged, v))) {
+            fail("partial-splice column " + std::to_string(t) +
+                 " is not the staged contiguous reference's row");
+        }
+    }
+    // The contiguous reference (the same rows staged into a narrow source, offset 0) must be
+    // byte-identical to the in-place offset splice.
+    if (partial_tap.bytes != reference_tap.bytes) {
+        fail("the source row offset splice and its contiguous reference differ");
+    }
+    for (std::int32_t t = 0; t < kTokens; ++t) {
+        if (t < kCopied) { continue; }
+        if (!matches(column_of(partial_tap, t), column_of(plain, t))) {
+            fail("column " + std::to_string(t) + " changed with the partial splice");
         }
     }
 
     if (failures == 0) {
-        std::printf("vision splice: %d merged columns exact, %d text columns bit-identical\n",
-                    kVisual, kTokens - kVisual);
+        std::printf("vision splice: %d merged columns exact and %d text columns bit-identical; "
+                    "partial run rows [%d, %d) in place == the contiguous reference\n",
+                    kVisual, kTokens - kVisual, kOffset, kOffset + kCopied);
         return 0;
     }
     return 1;

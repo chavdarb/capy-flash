@@ -2,13 +2,14 @@
 // per-item token ceiling and its under-permission-only clamp, the decode pixel bound that keeps
 // an over-cap image out of the decoder, the workspace plan the startup sizing builds from the
 // ceiling (encode peak + the 256B-aligned handoff, the receiver rank's handoff-only plan), the
-// chunk-cap walk that splits a prefill so one chunk carries at most one item's run start and
-// skips runs of a reused prefix, the use-span selection from the reuse base (the resume case),
-// the work the admission assessment prices (items and patch rows of the suffix), and the plan
-// prompt re-checks (payload, run and grid agreement, the registered bound). All pure host
-// functions of program/vision_prefill.h and frontend/image.h on hand-built prompts: no Engine,
-// no device. The GPU session itself (the lazy encode, the tp 2 handoff) is
-// test_inkling2_vision_session.
+// chunk-cap walk that splits a prefill so one chunk carries at most one item's run start, the
+// use-span selection from the reuse base (refused for a covered run and for a frontier inside a
+// run until M7b's image-aware identity), the work the admission assessment prices (items and
+// patch rows of the suffix), the plan prompt re-checks (payload, run and grid agreement, the
+// registered and the configured ceiling), and the reuse eligibility of an image-bearing prompt.
+// All pure host functions of program/vision_prefill.h, frontend/image.h and
+// frontend/prepared_prompt.h on hand-built prompts: no Engine, no device. The GPU session itself
+// (the lazy encode, the tp 2 handoff) is test_inkling2_vision_session.
 #include "models/inkling2/config.h"
 #include "models/inkling2/frontend/image.h"
 #include "models/inkling2/frontend/prepared_prompt.h"
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
@@ -202,17 +204,47 @@ void test_use_spans() {
     std::optional<detail::VisionPrefillPlan> root = detail::vision_uses(prompt, plan, 0);
     require(root.has_value() && root->uses.size() == 3 && root->max_merged_count == 36,
             "the root encodes every item and carries the widest");
-    // The resume at 110: a run ending at or before the reuse base was already encoded by the
-    // resident sequence.
-    std::optional<detail::VisionPrefillPlan> resume = detail::vision_uses(prompt, plan, 110);
-    require(resume.has_value() && resume->uses.size() == 2 &&
-                resume->uses[0].prepared_item_index == 1 &&
-                resume->uses[1].prepared_item_index == 2,
-            "the resume skips the covered leading item");
-    // A reuse base inside a run keeps the item (its rows still splice over suffix positions).
-    std::optional<detail::VisionPrefillPlan> mid = detail::vision_uses(prompt, plan, 105);
-    require(mid.has_value() && mid->uses.size() == 2 && mid->uses[0].prepared_item_index == 1,
-            "a reuse base inside a run keeps that item's rows (and still skips the covered one)");
+    // A reuse base before the first run covers no image token: every item is still used (the
+    // prefix holds no image, so no resident image state can be substituted).
+    std::optional<detail::VisionPrefillPlan> early = detail::vision_uses(prompt, plan, 5);
+    require(early.has_value() && early->uses.size() == 3 && early->uses[0].prepared_item_index == 0,
+            "a reuse base before the first run keeps every item");
+    // R1 (C3): a resume at 110 would skip the leading run on token ids alone - two images on the
+    // same grid share the run, so the resident state may be another image's. Refused until M7b.
+    require(!detail::vision_uses(prompt, plan, 110).has_value(),
+            "a reuse base covering a run is not skipped on token equality");
+    // A frontier strictly inside a run splits its cached and uncached columns: refused by name
+    // (M7b owns whether a matching cached image can ever be accepted here).
+    const auto refuses_frontier = [&](std::uint32_t base, const char* what) {
+        try {
+            (void)detail::vision_uses(prompt, plan, base);
+        } catch (const std::invalid_argument& error) {
+            if (std::string(error.what()).find("frontier falls inside an image placeholder run") ==
+                std::string::npos) {
+                std::fprintf(stderr, "FAIL: %s said: %s\n", what, error.what());
+                ++failures;
+            }
+            return;
+        }
+        require(false, what);
+    };
+    refuses_frontier(11, "a reuse base strictly inside the first run is not refused by name");
+    refuses_frontier(13, "a reuse base at the first run's last token is not refused by name");
+    // A frontier inside a later run first meets an already covered image (the earlier run ends
+    // before the base), so the covered-run rule returns no plan before the named refusal.
+    require(!detail::vision_uses(prompt, plan, 105).has_value(),
+            "a reuse base covering an earlier image returns no Vision plan");
+    // A frontier at the first run's start reuses nothing of any image: root-equivalent.
+    const auto at_start = detail::vision_uses(prompt, plan, 10);
+    require(at_start.has_value() && at_start->uses.size() == 3 &&
+                at_start->uses[0].prepared_item_index == 0,
+            "a reuse base at the first run's start keeps every item");
+    // A later run's start still leaves the earlier, now covered, run behind: refused.
+    require(!detail::vision_uses(prompt, plan, 100).has_value(),
+            "a reuse base at a later run's start would skip a covered image");
+    // At the first run's end the covered run would be skipped: refused (same R1 rule).
+    require(!detail::vision_uses(prompt, plan, 14).has_value(),
+            "a reuse base at a covered run's end is refused");
     // Beyond the last run: nothing to encode.
     require(!detail::vision_uses(prompt, plan, 176).has_value(),
             "a suffix past the last run carries no Vision work");
@@ -220,21 +252,23 @@ void test_use_spans() {
     const auto root_work = detail::vision_prefill_work(prompt, tower_config(), root->uses);
     require(root_work.first == 3 && root_work.second == 224,
             "the admission prices items and patch rows of the suffix");
-    const auto resume_work = detail::vision_prefill_work(prompt, tower_config(), resume->uses);
-    require(resume_work.first == 2 && resume_work.second == 208,
-            "the priced work skips the covered item");
+    const auto early_work = detail::vision_prefill_work(prompt, tower_config(), early->uses);
+    require(early_work.first == 3 && early_work.second == 224,
+            "the priced work before the first run carries every item");
 }
 
 void test_plan_prompt_validation() {
     // A well-formed prompt plans cleanly, and the geometry covers 4 + 16 + 36 merged rows.
-    const PreparedPromptData good        = three_image_prompt();
-    const detail::VisionPromptPlan built = detail::plan_prompt_vision(good, tower_config());
-    std::uint64_t merged                 = 0;
+    const PreparedPromptData good = three_image_prompt();
+    const detail::VisionPromptPlan built =
+        detail::plan_prompt_vision(good, tower_config(), frontend::kMaximumVisionItemMergedTokens);
+    std::uint64_t merged = 0;
     for (const VisionItemPlan& item : built.plan.items) { merged += item.merged_count; }
     require(built.plan.items.size() == 3 && merged == 56, "the plan covers every item's run");
     const auto refuses = [&](const PreparedPromptData& prompt, const char* what) {
         try {
-            (void)detail::plan_prompt_vision(prompt, tower_config());
+            (void)detail::plan_prompt_vision(prompt, tower_config(),
+                                             frontend::kMaximumVisionItemMergedTokens);
         } catch (const std::invalid_argument&) { return; }
         require(false, what);
     };
@@ -265,6 +299,46 @@ void test_plan_prompt_validation() {
     huge.media_payloads.push_back(
         std::make_unique<PreparedMediaPayload>(std::make_unique<std::uint16_t[]>(1), 1));
     refuses(huge, "an over-cap item is not refused before admission");
+    // I1: the Engine's configured ceiling (already clamped by vision_item_token_ceiling) is the
+    // real workspace extent. A lowered --max-vision-tokens must refuse at planning/admission, not
+    // pass planning and pricing and throw inside the transaction after the lane is occupied.
+    const auto refuses_with_ceiling = [&](const PreparedPromptData& prompt, std::uint32_t ceiling,
+                                          const char* what) {
+        try {
+            (void)detail::plan_prompt_vision(prompt, tower_config(), ceiling);
+        } catch (const std::invalid_argument& error) {
+            if (std::string(error.what()).find("configured per-item merged-token ceiling") ==
+                std::string::npos) {
+                std::fprintf(stderr, "FAIL: %s said: %s\n", what, error.what());
+                ++failures;
+            }
+            return;
+        }
+        require(false, what);
+    };
+    refuses_with_ceiling(good, 35, "a configured ceiling below the widest item is not refused");
+    require(detail::plan_prompt_vision(good, tower_config(), 36).plan.items.size() == 3,
+            "a configured ceiling equal to the widest item is accepted");
+    EngineOptions lowered;
+    lowered.max_vision_tokens = 35;
+    require(detail::vision_item_token_ceiling(lowered) == 35,
+            "the configured ceiling is the option's clamped value");
+    refuses_with_ceiling(good, detail::vision_item_token_ceiling(lowered),
+                         "the clamped option ceiling is not what plan_prompt_vision enforces");
+}
+
+void test_reuse_eligibility() {
+    // C3(a): an image-bearing prompt is not reuse-eligible until M7b widens the identity, even
+    // when its tokens permit it; a text prompt keeps the identity's own answer.
+    PreparedPromptData image_prompt = three_image_prompt();
+    image_prompt.identity.reusable  = true;
+    require(!image_prompt.reuse_eligible(), "an image-bearing prompt is not reuse-eligible");
+    PreparedPromptData text_prompt;
+    text_prompt.token_ids         = {1, 2, 3};
+    text_prompt.identity.reusable = true;
+    require(text_prompt.reuse_eligible(), "a reusable text prompt stays reuse-eligible");
+    text_prompt.identity.reusable = false;
+    require(!text_prompt.reuse_eligible(), "a token prompt without identity stays ineligible");
 }
 
 } // namespace
@@ -276,6 +350,7 @@ int main() {
     test_chunk_walk();
     test_use_spans();
     test_plan_prompt_validation();
+    test_reuse_eligibility();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

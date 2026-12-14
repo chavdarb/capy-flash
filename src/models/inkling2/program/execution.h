@@ -91,8 +91,10 @@ public:
     virtual void set_vision(std::uint32_t lane, PreparedPromptData& prompt,
                             VisionPrefillPlan plan) = 0;
     // The host patch payloads of the items this lane's session has already encoded are no longer
-    // needed (the tower consumed them): drop them. No-op without a session.
-    virtual void release_vision_payloads(std::uint32_t lane) noexcept = 0;
+    // needed (the tower consumed them): drop them. No-op without a session. Throws
+    // std::logic_error only on a session index no encode path can produce
+    // (VisionPrefillSession::release_encoded_payloads).
+    virtual void release_vision_payloads(std::uint32_t lane) = 0;
     // The lane's prompt completed: drop its Vision session (the merged rows in the shared
     // handoff are dead once the last splice ran). No-op without one.
     virtual void clear_vision(std::uint32_t lane) noexcept = 0;

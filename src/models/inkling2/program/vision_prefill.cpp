@@ -13,8 +13,7 @@ namespace ninfer::models::inkling2::detail {
 namespace {
 
 [[nodiscard]] std::size_t checked_mul(std::uint64_t a, std::uint64_t b, const char* what) {
-    if (a > std::numeric_limits<std::size_t>::max() / (b == 0 ? 1 : b) ||
-        a * b > std::numeric_limits<std::size_t>::max()) {
+    if (b != 0 && a > std::numeric_limits<std::size_t>::max() / b) {
         throw std::overflow_error(std::string(what) + " exceeds the addressable extent");
     }
     return static_cast<std::size_t>(a * b);
@@ -28,13 +27,6 @@ const VisionItemControl& control_at(const VisionPrefillPlan& plan, std::uint32_t
 }
 
 } // namespace
-
-const VisionWorkspacePlan* rank_vision(const VisionWorkspacePlan* encoder,
-                                       const VisionWorkspacePlan* receiver, int rank,
-                                       int vision_rank) noexcept {
-    if (receiver != nullptr && rank != vision_rank) { return receiver; }
-    return encoder;
-}
 
 namespace {
 
@@ -91,7 +83,8 @@ std::uint32_t vision_item_token_ceiling(const EngineOptions& options) noexcept {
         frontend::kMaximumVisionItemMergedTokens));
 }
 
-VisionPromptPlan plan_prompt_vision(const PreparedPromptData& prompt, const VisionConfig& config) {
+VisionPromptPlan plan_prompt_vision(const PreparedPromptData& prompt, const VisionConfig& config,
+                                    std::uint32_t max_merged_tokens) {
     if (prompt.vision_items.empty()) {
         throw std::invalid_argument("the prompt carries no Vision items");
     }
@@ -123,6 +116,14 @@ VisionPromptPlan plan_prompt_vision(const PreparedPromptData& prompt, const Visi
         if (merged > frontend::kMaximumVisionItemMergedTokens) {
             throw std::invalid_argument(
                 "Vision item exceeds the registered per-item merged-token bound");
+        }
+        // The configured ceiling (`--max-vision-tokens`, already clamped to the registered bound):
+        // a lower option is the Engine's real workspace and admission has to refuse here by name,
+        // not after the resource transaction occupied the lane.
+        if (merged > max_merged_tokens) {
+            throw std::invalid_argument(
+                "Vision item exceeds the configured per-item merged-token ceiling of " +
+                std::to_string(max_merged_tokens));
         }
         if (item.token_count != merged) {
             throw std::invalid_argument("Vision item run does not match its grid");
@@ -157,6 +158,9 @@ std::optional<VisionPrefillPlan> vision_uses(const PreparedPromptData& prompt,
                                              std::shared_ptr<const VisionPromptPlan> prompt_plan,
                                              std::uint32_t reuse_base) {
     if (!prompt_plan || prompt_plan->plan.items.empty()) { return std::nullopt; }
+    if (prompt.vision_items.size() != prompt_plan->plan.items.size()) {
+        throw std::invalid_argument("Vision plan does not describe the prepared prompt's items");
+    }
     VisionPrefillPlan plan;
     plan.prompt_plan = std::move(prompt_plan);
     plan.uses.reserve(plan.prompt_plan->plan.items.size());
@@ -165,9 +169,27 @@ std::optional<VisionPrefillPlan> vision_uses(const PreparedPromptData& prompt,
         const VisionItem& item    = prompt.vision_items[i];
         const std::uint32_t begin = item.token_begin;
         const std::uint32_t end   = item.token_begin + item.token_count;
-        if (end <= reuse_base) { continue; } // the reused prefix covers this image: never encoded
         if (begin >= end || begin < previous_end) {
             throw std::invalid_argument("Vision suffix item spans are invalid or unordered");
+        }
+        // TODO(M7b): image-aware reuse identity. PromptIdentity gains the image content digest,
+        // grid and placeholder span (retained after payload release); plan_request folds it into
+        // the prefix digests; resident_matches/checkpoint compare it; inspect_admission's
+        // vision_plan refusal and the covered-run refusal below then narrow to a full image
+        // match. What a frontier strictly inside a run may do is M7b's decision too. Today the
+        // two cases are refused: a covered run without an image identity, and the inside-run
+        // frontier by name.
+        if (end <= reuse_base) {
+            // The resident prefix covers this image, but token ids are not an identity: two
+            // images on the same tile grid share the placeholder run, so the resident state may
+            // hold another image. Never skip on token equality alone.
+            return std::nullopt;
+        }
+        if (begin < reuse_base) {
+            // The frontier falls strictly inside this image: the prefix fixed part of its run's
+            // columns from a state whose image identity is not known. Refused by name until M7b.
+            throw std::invalid_argument(
+                "Vision reuse frontier falls inside an image placeholder run");
         }
         plan.uses.push_back(VisionUseSpan{
             .begin               = begin,
@@ -409,17 +431,23 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     const VisionItemControl& control = control_at(plan_, active->control_index);
     Tensor output                    = bind_rank_output(0, control.plan.merged_count);
     std::array<Tensor, 2> embeddings{};
-    embeddings[0] = output;
+    embeddings[0]       = output;
+    const bool encode   = !active_item_ || *active_item_ != active->prepared_item_index;
+    const auto& payload = prompt_.media_payloads[active->prepared_item_index];
+    if (encode && !payload) {
+        // Production releases a chunk's payloads after the forward consumed the handoff, so a
+        // later chunk of the same run reuses the active rows and must never re-encode; a session
+        // that had to would be reading bytes its caller already dropped.
+        throw std::logic_error("Vision item payload was released before its encode");
+    }
     if (tensor_parallel_) {
         Tensor peer_output = bind_rank_output(1, control.plan.merged_count);
         embeddings[1]      = peer_output;
-        if (!active_item_ || *active_item_ != active->prepared_item_index) {
-            const auto& payload = prompt_.media_payloads[active->prepared_item_index];
+        if (encode) {
             const execution::VisionItemView item{payload->span(), &control};
             encode_on_ranks(item, output, peer_output);
         }
-    } else if (!active_item_ || *active_item_ != active->prepared_item_index) {
-        const auto& payload = prompt_.media_payloads[active->prepared_item_index];
+    } else if (encode) {
         const execution::VisionItemView item{payload->span(), &control};
         const VisionRank& rank = ranks_[0];
         const ScopedCurrentDevice restore(rank.device->device);
@@ -428,7 +456,7 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         rank.encoder->encode(item, output, encode_space(rank));
         timers_.back().record_stop();
     }
-    if (!active_item_ || *active_item_ != active->prepared_item_index) {
+    if (encode) {
         active_item_          = active->prepared_item_index;
         active_handoff_bytes_ = output.bytes();
         handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
@@ -437,9 +465,11 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     return VisionChunk{static_cast<std::int32_t>(end - begin), active->begin, &control, embeddings};
 }
 
-void VisionPrefillSession::release_encoded_payloads() noexcept {
+void VisionPrefillSession::release_encoded_payloads() {
     for (const std::uint32_t item_index : encoded_payloads_pending_release_) {
-        if (item_index >= prompt_.media_payloads.size()) { std::terminate(); }
+        if (item_index >= prompt_.media_payloads.size()) {
+            throw std::logic_error("Vision payload release names a missing item");
+        }
         prompt_.media_payloads[item_index].reset();
     }
     encoded_payloads_pending_release_.clear();

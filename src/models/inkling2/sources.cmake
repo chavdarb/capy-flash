@@ -6,6 +6,7 @@ target_sources(ninfer_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/load/bindings.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/draft.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/expert_banks.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/load/processor_config.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/sharding.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/text.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/vision.cpp"

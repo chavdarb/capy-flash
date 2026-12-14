@@ -62,6 +62,7 @@
 #include "fixtures/inkling2_vision/inkling2_vision_golden.h"
 #include "models/inkling2/config.h"
 #include "models/inkling2/frontend/image.h"
+#include "models/inkling2/load/processor_config.h"
 #include "models/inkling2/sha256.h"
 
 #include <nlohmann/json.hpp>
@@ -89,6 +90,7 @@ using namespace ninfer::models;
 using namespace ninfer::testing::inkling2_vision;
 using ninfer::testing::sha256_of;
 namespace frontend = ninfer::models::inkling2::frontend;
+namespace loading  = ninfer::models::inkling2::loading;
 using ninfer::models::inkling2::VisionConfig;
 using Json = nlohmann::json;
 
@@ -706,7 +708,7 @@ constexpr std::string_view kRealProcessorConfig = R"json({
 
 void expect_reject(std::string_view json, std::string_view needle) {
     try {
-        frontend::check_processor_config(json, tower_config());
+        loading::check_processor_config(json, tower_config());
     } catch (const std::invalid_argument& error) {
         if (std::string(error.what()).find(needle) == std::string::npos) {
             fail("refusal for <" + std::string(needle) + "> said: " + std::string(error.what()));
@@ -723,7 +725,7 @@ std::string variant(const std::function<void(Json&)>& edit) {
 }
 
 void check_processor_config() {
-    frontend::check_processor_config(kRealProcessorConfig, tower_config());
+    loading::check_processor_config(kRealProcessorConfig, tower_config());
 
     expect_reject(variant([](Json& c) { c["image_processor"]["image_mean"] = {0.49, 0.5, 0.5}; }),
                   "image_mean");

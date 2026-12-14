@@ -73,6 +73,16 @@ struct PreparedPromptData {
 
     [[nodiscard]] bool has_media() const noexcept { return !vision_items.empty(); }
 
+    // Whether this prompt may seed or match a reusable prefix. An image-bearing prompt is not
+    // reuse-eligible until M7b widens the identity: the frontier digests compare token ids only,
+    // and two different images on the same tile grid share exactly the same placeholder run, so a
+    // resident state computed from another image would be substituted for this one. The prefix
+    // and its checkpoints stay sound for text prompts (this predicate is the `identity.reusable`
+    // contract of program/planning); the M7b identity carries the image content digest, grid and
+    // placeholder span, retained after payload release, in PromptIdentity, the digests
+    // plan_request stores, resident_matches/checkpoint, and the skip in vision_uses.
+    [[nodiscard]] bool reuse_eligible() const noexcept { return identity.reusable && !has_media(); }
+
     // Drops every host patch payload while keeping the items' structural identity, as
     // VisionPrefillSession's releases do (PreparedMediaPayload above).
     void release_all_media_payloads() noexcept {

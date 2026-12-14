@@ -1,9 +1,9 @@
 #include "models/inkling2/load.h"
 
 #include "artifact/reader.h"
-#include "models/inkling2/frontend/image.h"
 #include "models/inkling2/load/bindings.h"
 #include "models/inkling2/load/expert_banks.h"
+#include "models/inkling2/load/processor_config.h"
 #include "models/inkling2/load/sharding.h"
 
 #include <array>
@@ -63,7 +63,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     // pad, normalization, patch and merge geometry and the image token the request-side image
     // path applies (frontend/image.h) are the ones validated here.
     if (out->config.vision) {
-        frontend::check_processor_config(out->resources.processor_config_json, *out->config.vision);
+        loading::check_processor_config(out->resources.processor_config_json, *out->config.vision);
     }
     loading::Bindings bindings(binder);
     out->weights.text = loading::bind_text(bindings, out->config.text);

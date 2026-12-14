@@ -301,10 +301,12 @@ void Forward<Arena>::embed(const RankTensors& ids, RankTensors& x, const VisualS
                          s(r));
             // The splice (execution/forward.h VisualSplice): the merged tower rows replace the
             // placeholder columns after the norm, exactly as the tower wrote them - they bypass
-            // embed_norm (tools/inkling2_vision/README.md answer (a)). With no splice this runs
-            // no op, so every text-only route is bit-identical.
+            // embed_norm (tools/inkling2_vision/README.md answer (a)). The source may hold the
+            // whole item handoff while this chunk splices one run of rows from it (row_offset).
+            // With no splice this runs no op, so every text-only route is bit-identical.
             if (visual != nullptr) {
-                ops::scatter(visual->embeddings[at(r)], visual->columns[at(r)], x[at(r)], s(r));
+                ops::scatter(visual->embeddings[at(r)], visual->columns[at(r)], x[at(r)], s(r),
+                             visual->row_offset);
             }
         }
     });

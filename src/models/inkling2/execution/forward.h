@@ -94,20 +94,24 @@ struct FeatureSink {
 class PrefetchLane; // prefetch_lane.h
 
 // The merged Vision embeddings a prefill call embeds in place of image placeholder tokens:
-// `embeddings` BF16 [H, V] per rank (at tp 2 both ranks hold the same values through the prefill
-// handoff, M7), `columns` device I32 [V] per rank: the call's chunk-relative column each row
-// replaces (the image's placeholder run). embed() applies the splice after the embedding norm by
-// scattering: the merged tower outputs are already Text hidden states, so the visual rows bypass
-// embed_norm and are written exactly (tools/inkling2_vision/README.md answer (a)). A text-only
-// call passes no splice: embed() then runs the same ops on the same columns, bit-identical.
+// `embeddings` BF16 [H, V_total] per rank (at tp 2 both ranks hold the same values through the
+// prefill handoff, M7), `columns` device I32 [V] per rank: the call's chunk-relative column each
+// copied row replaces (the image's placeholder run), and `row_offset`: the first row of
+// `embeddings` this call splices. A run that straddles the chunk boundary copies only its rows
+// inside the chunk ([row_offset, row_offset + V)) from the full handoff; the rest stays for the
+// next chunk. embed() applies the splice after the embedding norm by scattering: the merged tower
+// outputs are already Text hidden states, so the visual rows bypass embed_norm and are written
+// exactly (tools/inkling2_vision/README.md answer (a)). A text-only call passes no splice: embed()
+// then runs the same ops on the same columns, bit-identical.
 //
 // The splice is a run() parameter, never a ForwardRank field: the ranks operand array lives for
 // the whole execution while the decode graph is captured lazily inside a later run() - a field
 // left over from a Vision prefill would be recorded into that graph and replayed over dead
 // buffers on every decode. A parameter cannot be inherited by a capture it does not belong to.
 struct VisualSplice {
-    std::array<Tensor, 2> embeddings; // BF16 [H, V] per rank
+    std::array<Tensor, 2> embeddings; // BF16 [H, V_total] per rank, the full item handoff
     std::array<Tensor, 2> columns;    // device I32 [V] per rank, the columns the rows replace
+    std::int32_t row_offset = 0;      // the first source row of columns[0]
 };
 
 // One rank's operands. `config` is the rank's geometry (shard_text_config at tp 2, the logical

@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -27,19 +28,26 @@ std::vector<std::uint16_t> bit_pattern(std::size_t count, std::uint32_t seed) {
 }
 
 int scatter_case(std::int32_t rows, const std::vector<std::int32_t>& indices,
-                 std::int32_t destination_columns) {
-    const std::int32_t source_columns = static_cast<std::int32_t>(indices.size());
+                 std::int32_t destination_columns, std::int32_t source_columns = -1,
+                 std::int32_t source_row_offset = 0) {
+    const std::int32_t copied_columns = static_cast<std::int32_t>(indices.size());
+    if (source_columns < 0) { source_columns = copied_columns; }
     const auto source = bit_pattern(static_cast<std::size_t>(rows) * source_columns, 0x1324'68acu);
     const auto destination =
         bit_pattern(static_cast<std::size_t>(rows) * destination_columns, 0x9876'4321u);
-    auto expected = destination;
-    for (std::int32_t source_column = 0; source_column < source_columns; ++source_column) {
-        const std::int32_t destination_column = indices[static_cast<std::size_t>(source_column)];
-        for (std::int32_t row = 0; row < rows; ++row) {
-            expected[static_cast<std::size_t>(destination_column) * rows + row] =
-                source[static_cast<std::size_t>(source_column) * rows + row];
+    // The independent oracle: a plain host loop over the selected source columns.
+    const auto expected_for = [&](std::int32_t offset) {
+        auto out = destination;
+        for (std::int32_t column = 0; column < copied_columns; ++column) {
+            const std::int32_t destination_column = indices[static_cast<std::size_t>(column)];
+            for (std::int32_t row = 0; row < rows; ++row) {
+                out[static_cast<std::size_t>(destination_column) * rows + row] =
+                    source[static_cast<std::size_t>(offset + column) * rows + row];
+            }
         }
-    }
+        return out;
+    };
+    const auto expected = expected_for(source_row_offset);
 
     GuardedDeviceBuffer device_source(source.size() * sizeof(std::uint16_t));
     GuardedDeviceBuffer device_indices(indices.size() * sizeof(std::int32_t));
@@ -50,17 +58,33 @@ int scatter_case(std::int32_t rows, const std::vector<std::int32_t>& indices,
                                       destination.size() * sizeof(std::uint16_t));
 
     Tensor source_tensor(device_source.data(), DType::BF16, {rows, source_columns});
-    Tensor indices_tensor(device_indices.data(), DType::I32, {source_columns});
+    Tensor indices_tensor(device_indices.data(), DType::I32, {copied_columns});
     Tensor destination_tensor(device_destination.data(), DType::BF16, {rows, destination_columns});
-    ops::scatter(source_tensor, indices_tensor, destination_tensor, nullptr);
+    ops::scatter(source_tensor, indices_tensor, destination_tensor, nullptr, source_row_offset);
     cuda_synchronize();
 
-    const std::string label =
-        "scatter D=" + std::to_string(rows) + " V=" + std::to_string(source_columns);
-    int failures = 0;
-    failures += verify_exact(
-        label.c_str(), from_device<std::uint16_t>(device_destination.data(), destination.size()),
-        expected);
+    const std::string label = "scatter D=" + std::to_string(rows) +
+                              " V=" + std::to_string(copied_columns) +
+                              " offset=" + std::to_string(source_row_offset);
+    const auto actual = from_device<std::uint16_t>(device_destination.data(), destination.size());
+    int failures      = 0;
+    failures += verify_exact(label.c_str(), actual, expected);
+    // Mutation control: an implementation that ignored the offset (or copied from the head of
+    // the source) would produce the offset-0 result, which must differ here - and the oracle
+    // itself must separate the two, or the case would not discriminate the offset at all.
+    if (source_row_offset != 0) {
+        const auto offset_zero = expected_for(0);
+        if (std::memcmp(expected.data(), offset_zero.data(),
+                        expected.size() * sizeof(std::uint16_t)) == 0) {
+            std::cout << "FAIL: " << label << " oracle does not discriminate offset 0\n";
+            ++failures;
+        }
+        if (std::memcmp(actual.data(), offset_zero.data(), actual.size() * sizeof(std::uint16_t)) ==
+            0) {
+            std::cout << "FAIL: " << label << " produced the offset-0 result\n";
+            ++failures;
+        }
+    }
     failures +=
         verify_exact((label + " preserves source").c_str(),
                      from_device<std::uint16_t>(device_source.data(), source.size()), source);
@@ -70,6 +94,35 @@ int scatter_case(std::int32_t rows, const std::vector<std::int32_t>& indices,
     failures += device_source.verify_guards((label + " source").c_str());
     failures += device_indices.verify_guards((label + " indices").c_str());
     failures += device_destination.verify_guards((label + " destination").c_str());
+    return failures;
+}
+
+int scatter_offset_refusals(std::int32_t rows) {
+    const std::vector<std::int32_t> indices{1, 0};
+    const auto source      = bit_pattern(static_cast<std::size_t>(rows) * 3, 0x2468'ace1u);
+    const auto destination = bit_pattern(static_cast<std::size_t>(rows) * 4, 0x1357'9bdfu);
+    GuardedDeviceBuffer device_source(source.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_indices(indices.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer device_destination(destination.size() * sizeof(std::uint16_t));
+    device_source.copy_from_host(source.data(), source.size() * sizeof(std::uint16_t));
+    device_indices.copy_from_host(indices.data(), indices.size() * sizeof(std::int32_t));
+    device_destination.copy_from_host(destination.data(),
+                                      destination.size() * sizeof(std::uint16_t));
+    Tensor source_tensor(device_source.data(), DType::BF16, {rows, 3});
+    Tensor indices_tensor(device_indices.data(), DType::I32, {2});
+    Tensor destination_tensor(device_destination.data(), DType::BF16, {rows, 4});
+    const auto refuses = [&](std::int32_t offset, const char* what) {
+        try {
+            ops::scatter(source_tensor, indices_tensor, destination_tensor, nullptr, offset);
+        } catch (const std::invalid_argument&) { return 0; }
+        std::cout << "FAIL: " << what << '\n';
+        return 1;
+    };
+    int failures = refuses(2, "scatter accepted offset + V past the source columns");
+    failures += refuses(-1, "scatter accepted a negative source row offset");
+    failures += device_source.verify_guards("scatter refusal source");
+    failures += device_indices.verify_guards("scatter refusal indices");
+    failures += device_destination.verify_guards("scatter refusal destination");
     return failures;
 }
 
@@ -146,6 +199,13 @@ int main() {
     failures += continuation_case(5, 3);
     failures += scatter_case(5120, {4, 0, 7, 2}, 9);
     failures += scatter_case(2048, {5, 1, 3}, 7);
+    // A source row offset: a wider handoff, of which one run of rows is copied.
+    failures += scatter_case(5120, {4, 0, 7, 2}, 9, 11, 3);
+    failures += scatter_case(2048, {5, 1, 3}, 7, 9, 6);
+    failures += scatter_case(5120, {4, 0, 7, 2}, 9, 11, 0);
+    // The last legal offset (offset + V == source columns).
+    failures += scatter_case(1024, {2, 0}, 5, 4, 2);
+    failures += scatter_offset_refusals(1024);
     std::cout << (failures ? "FAIL" : "OK") << " scatter\n";
     return failures ? 1 : 0;
 }

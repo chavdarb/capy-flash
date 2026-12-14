@@ -60,14 +60,13 @@
 // a frame and comes back as a named InvalidMedia, pinned by
 // tests/fixtures/inkling2/images/img_animated.webp.
 //
-// The processor-config cross-check (M5 item B): the artifact stores the checkpoint's
-// `processor_config.json` verbatim (M1); nothing else validates its pixel semantics against the
-// bound `VisionConfig`. `check_processor_config()` takes the stored bytes as an input parameter -
-// the same shape as the Qwen front end validating its loaded resource bytes
-// (`qwen3_5/frontend/frontend.cpp:164-201`) - and refuses anything the compiled pipeline cannot
-// produce: the fused `RN32((v - 127.5) / 127.5)` fast path is the only normalization that exists,
-// the 40-px ceil-tile policy is the only geometry (no resize), and an unread member could carry a
-// pipeline this front end does not run.
+// The processor-config cross-check (M5 item B) lives in the loading library
+// (`load/processor_config.h`): the artifact stores the checkpoint's `processor_config.json`
+// verbatim (M1), and plan_load validates its pixel semantics against the bound `VisionConfig`
+// before materialization. It refuses anything the compiled pipeline cannot produce: the fused
+// `RN32((v - 127.5) / 127.5)` fast path is the only normalization that exists, the 40-px
+// ceil-tile policy is the only geometry (no resize), and an unread member could carry a pipeline
+// this front end does not run.
 
 #include "models/inkling2/config.h"
 #include "models/inkling2/frontend/processor.h"
@@ -192,15 +191,5 @@ prepare_image_item(const VisionConfig& config, const RgbImage& image,
 prepare_encoded_image(const VisionConfig& config, std::span<const std::uint8_t> bytes,
                       std::uint64_t max_merged_tokens = kMaximumVisionItemMergedTokens,
                       std::uint64_t max_encoded_bytes = kDefaultMaximumEncodedImageBytes);
-
-// Cross-check the stored `processor_config.json` bytes of the processor resource against the bound
-// `VisionConfig` and the compiled pixel pipeline (the Qwen front end's validate_pixel_pipeline is
-// the precedent). Everything is refused with a named std::invalid_argument: malformed JSON, an
-// unread member at either level, a pipeline flag not enabled, mean/std/rescale other than the
-// 0.5 / 0.5 / 1/255 that fuse into the compiled RN32((v - 127.5) / 127.5) fast path, a `size`
-// that is not the single tile of `merge_size * patch_size` pixels, an emitted patch/merge/temporal
-// member that disagrees with the `VisionConfig`, and an `image_token` that is not the placeholder
-// prompt_layout.cpp expands. Returns nothing: the bytes stay stored, the result is the refusal.
-void check_processor_config(std::string_view processor_config_json, const VisionConfig& vision);
 
 } // namespace ninfer::models::inkling2::frontend

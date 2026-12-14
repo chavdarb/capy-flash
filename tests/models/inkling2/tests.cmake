@@ -30,7 +30,7 @@ ninfer_add_test(ninfer_inkling2_vision_control_tables_test
 ninfer_add_test(ninfer_inkling2_vision_image_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_image.cpp"
   NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_inkling2_frontend)
+  LIBRARIES ninfer_inkling2_frontend ninfer_model_loading)
 
 # Tensor-parallel placement of every logical parameter of the released and the synthetic
 # geometry (CPU only).
@@ -284,8 +284,7 @@ set_tests_properties(
 # on real tower weights, every materialized stage within 2e-3 rel L2 and the merged output within
 # the 1.25x FP64 bound (tools/inkling2_vision/README.md, acceptance). The artifact must be
 # converted with the `vision` component (tools/convert/inkling2.py); without it the test skips
-# (77). Expected red on a GPU until the D=64 axial-rope and packed-attention kernels land (test
-# header). CUDA device.
+# (77). CUDA device.
 set(NINFER_TEST_INKLING2_VISION_ARTIFACT "" CACHE FILEPATH
   "Inkling 2 artifact with the vision component for ninfer_inkling2_vision_encoder_test")
 set(inkling2_vision_args)
@@ -323,8 +322,7 @@ ninfer_add_test(ninfer_inkling2_vision_admission_test
 # encode, tp 2 merged-row handoff, the straddling chunk and payload release through the real
 # media carrier. Any artifact converted with the `vision` component works (the tower geometry is
 # read from it): point NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT at the synthetic one
-# (tools/capy_flash/make_test_inkling2_artifact.sh); without it the test skips (77). Expected
-# red on a GPU until the two pinned pending kernels land (test header, the M6 precedent).
+# (tools/capy_flash/make_test_inkling2_artifact.sh); without it the test skips (77).
 # CUDA device.
 set(NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT "" CACHE FILEPATH
   "Inkling 2 artifact with the vision component for ninfer_inkling2_vision_session_test")

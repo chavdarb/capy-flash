@@ -18,7 +18,3 @@ target_link_libraries(ninfer_inkling2_frontend PUBLIC ninfer_text ninfer_jinja n
 # The request-side image path (frontend/image.cpp) decodes through the house FFmpeg primitive. It is
 # a PRIVATE dependency: image.h does not name media/decode, only image.cpp does.
 target_link_libraries(ninfer_inkling2_frontend PRIVATE ninfer_media_decode)
-# plan_load cross-checks the `vision` component's stored processor_config.json against the
-# VisionConfig with frontend::check_processor_config (frontend/image.h): an acyclic direction, the
-# frontend library references no model-loading symbol.
-target_link_libraries(ninfer_model_loading PRIVATE ninfer_inkling2_frontend)

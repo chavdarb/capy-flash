@@ -5,11 +5,14 @@
 // spans of the prompt suffix, the lazy encode of each item into the workspace handoff, and the
 // release of the host patch payloads after the tower consumed them.
 //
-// Chunking: a prefill chunk never splits an image's placeholder run. prepare_chunk(begin, len)
-// caps the chunk at the start of the following item, and an item whose merged rows extend past the
-// chunk end keeps its handoff until the chunk covering the run's last token has run (the encoder
-// may then overwrite it, ordered by the events below). A chunk that covers no run is ordinary
-// text: the same forward call as without Vision.
+// Chunking: prepare_chunk(begin, len) caps the chunk at the start of the following item, so a
+// chunk starts at most one item's encode and never encodes two items. A run whose merged rows
+// extend past the chunk end still straddles the boundary - normal, since the cap is the next
+// item's start, not the nominal chunk boundary - and both chunks splice their own contiguous run
+// of the item's rows from the handoff (execution/forward.h VisualSplice's row offset). An item
+// whose rows extend past the chunk end keeps its handoff until the chunk covering the run's last
+// token has run (the encoder may then overwrite it, ordered by the events below). A chunk that
+// covers no run is ordinary text: the same forward call as without Vision.
 //
 // Tensor parallelism (decision D2): at tp 2 the rank holding the tower (`vision_rank`) encodes
 // each item into its own handoff and records `encoded_`; the other rank waits on that event,
@@ -56,12 +59,6 @@ struct VisionWorkspacePlan {
     std::size_t handoff_capacity_bytes = 0; // output_hidden * max_merged_tokens * 2
     std::size_t capacity_bytes         = 0; // the whole region this rank allocates
 };
-
-// The per-rank plan view, mirroring qwen's WorkspacePlan::rank_vision: at tp 2 the rank that is
-// not `vision_rank` gets the receiver plan.
-[[nodiscard]] const VisionWorkspacePlan* rank_vision(const VisionWorkspacePlan* encoder,
-                                                     const VisionWorkspacePlan* receiver, int rank,
-                                                     int vision_rank) noexcept;
 
 // The two plans of one rank set (pure host math; `encode_peak_bytes` is
 // VisionEncoder::workspace_bytes at `max_merged_tokens`): the encoding rank runs the tower in the
@@ -125,14 +122,25 @@ struct VisionChunk {
 // packed payload ranges, cross-checked against the payloads and the placeholder runs. Throws
 // std::invalid_argument naming the first disagreement (a missing payload, a payload that is not
 // the grid's patch rows, runs that are not the prompt's placeholder runs in order, an item whose
-// run length is not its merged count, or a run past `prompt_tokens`);
-// frontend::plan_vision_control's own extent errors propagate.
+// run length is not its merged count, or a run past `prompt_tokens`). `max_merged_tokens` is the
+// Engine's configured per-item ceiling (`vision_item_token_ceiling`, already clamped to the
+// registered bound): an item past it is refused here, at planning/admission, instead of inside
+// the resource transaction after a lane is occupied. frontend::plan_vision_control's own extent
+// errors propagate.
 [[nodiscard]] VisionPromptPlan plan_prompt_vision(const PreparedPromptData& prompt,
-                                                  const VisionConfig& config);
+                                                  const VisionConfig& config,
+                                                  std::uint32_t max_merged_tokens);
 
-// The suffix use spans of `prompt_plan` against a reused prefix: an item is used exactly when
-// its run ends after `reuse_base` (a prefix-covered image is never encoded). An empty result (and
-// no plan) when no item survives. The plan carries the prompt plan and the widest used item.
+// The suffix use spans of `prompt_plan` against a reused prefix. Until M7b widens the identity,
+// this never relies on token equality to skip an image: a covered run (end <= reuse_base) would
+// mean reusing a resident state that may hold a different image on the same placeholder run, so
+// it returns std::nullopt (no Vision work: the request cannot be served by this reuse); a frontier
+// strictly inside a run (begin < reuse_base < end) would splice rows whose cached columns the
+// prefix already fixed and is refused (by a named std::invalid_argument when that run is the
+// first one the base reaches; a covered earlier run returns no plan first). A frontier at or
+// before the first used run's begin keeps every item. An empty result (and no plan) when no item
+// survives. The plan carries the prompt plan and the widest used item. How a covered run is
+// skipped and whether an inside-run frontier can ever be accepted are M7b's image-aware identity.
 [[nodiscard]] std::optional<VisionPrefillPlan>
 vision_uses(const PreparedPromptData& prompt, std::shared_ptr<const VisionPromptPlan> prompt_plan,
             std::uint32_t reuse_base);
@@ -186,8 +194,9 @@ public:
 
     // Drops the host payloads of the items encoded so far (the tower consumed them; the merged
     // rows stay in the handoff). The prompt keeps its structural identity, so a later chunk still
-    // finds its item.
-    void release_encoded_payloads() noexcept;
+    // finds its item. Throws std::logic_error if a pending index names no payload slot, which no
+    // session path can produce (the encode records an item before it releases it).
+    void release_encoded_payloads();
 
     // The session's total encode time (the item timers), seconds.
     [[nodiscard]] double elapsed_seconds() const;
