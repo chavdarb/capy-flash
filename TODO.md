@@ -21,13 +21,14 @@ synthetic tower (120-pass convert suite; stored config = the 13-member contract)
 (16×64 geometry pinned; Engine guard still closed), M3 host control tables + patchify payload +
 placeholder runs (CPU test byte-exact vs goldens), M5 image path (decode gate PNG/JPEG/WebP, D7
 cap-as-reject, processor-config cross-check; PNG/WebP payloads bit-exact vs goldens incl. the odd
-fixture), and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register
-the D=64 profiles with named kernel-pending throws) plus their qualification suites; each step
-was reviewed by a separate reviewer (all Critical/Important findings fixed). In flight: M6 tower
-forward + parameter/loader binding + splice hook. Remaining: M7 program/session + synthetic
-artifact, the two D=64 kernels, M8 serving, M9 docs, and every GPU qualification in the deferred
-window. The Issue is not filed; per `CONTRIBUTING.md` the direction and ownership model need
-maintainer confirmation before this becomes a PR.
+fixture), M6 tower forward + name-complete loader binding + splice hook (encoder stage-parity and
+splice tests registered behind artifact env gates, 77-skip; a zlib npz reader qualifies all 103
+goldens on cpu), and M4 ops routes (`scaled_residual_add` complete; rope and packed attention
+register the D=64 profiles with named kernel-pending throws) plus their qualification suites; each
+step was reviewed by a separate reviewer (all Critical/Important findings fixed). Remaining: the
+two D=64 kernels, M7 program/session + synthetic artifact, M8 serving, M9 docs, and every GPU
+qualification in the deferred window. The Issue is not filed; per `CONTRIBUTING.md` the direction
+and ownership model need maintainer confirmation before this becomes a PR.
 
 ## Milestones
 
