@@ -1238,6 +1238,49 @@ int test_prompt_cache_engine_candidates() {
     return failures;
 }
 
+// The Inkling 2 reasoning family is a different prompt lowering, not a different media path: an
+// OpenAI request's image parts and tools must survive translation exactly as on Qwen, in order, so
+// the front end sees the images the client sent.
+int test_inkling2_image_translation() {
+    int failures                   = 0;
+    Json body                      = base_request();
+    body["model"]                  = "inkling-2-mini";
+    body["messages"][0]["content"] = Json::array(
+        {Json{{"type", "text"}, {"text", "look"}},
+         Json{{"type", "image_url"}, {"image_url", Json{{"url", "data:image/png;base64,AAAA"}}}},
+         Json{{"type", "image_url"}, {"image_url", Json{{"url", "https://example.test/b.png"}}}}});
+    body["tools"] = Json::array(
+        {Json{{"type", "function"},
+              {"function",
+               Json{{"name", "look"},
+                    {"description", "look"},
+                    {"parameters", Json{{"type", "object"}, {"properties", Json::object()}}}}}}});
+    const GenerationRequest request = parse(body).generation;
+    failures +=
+        check(request.media_item_count() == 2, "Inkling image parts lost in the OpenAI envelope");
+    ServeOptions server;
+    const ResolvedPromptSemantics inkling =
+        resolve_prompt_semantics(request, server, ReasoningEffortFamily::Inkling2);
+    const ninfer::PromptInput input =
+        to_prompt_input(request, inkling, [](const ContentPart& part) {
+            ninfer::OwnedMedia media;
+            media.kind                = ninfer::MediaKind::Image;
+            media.bytes               = {1, 2, 3};
+            media.image_resize_policy = part.image_resize_policy;
+            return media;
+        });
+    failures += check(input.messages.size() == 1 && input.messages[0].parts.size() == 3 &&
+                          input.messages[0].parts[0].kind == ninfer::MessagePartKind::Text &&
+                          input.messages[0].parts[1].kind == ninfer::MessagePartKind::Media &&
+                          input.messages[0].parts[1].media.kind == ninfer::MediaKind::Image &&
+                          input.messages[0].parts[2].kind == ninfer::MessagePartKind::Media &&
+                          input.messages[0].parts[2].media.bytes.size() == 3,
+                      "Inkling image parts did not reach PromptInput in order");
+    failures +=
+        check(input.options.tool_jsons.size() == 1, "Inkling tool declarations lost with images");
+    return failures;
+}
+
 int main() {
     int failures = 0;
     failures += test_request_envelope_and_sampling();
@@ -1246,6 +1289,7 @@ int main() {
     failures += test_constraint_limits();
     failures += test_tools();
     failures += test_messages_and_media();
+    failures += test_inkling2_image_translation();
     failures += test_prompt_cache_engine_candidates();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();

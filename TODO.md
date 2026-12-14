@@ -145,17 +145,20 @@ Items 1-3 are complete (item 2's landed note); the executable remainder is 4-7.
      still matches; text identities unchanged; inside-run frontier still refused.
    - Acceptance: new prefix-reuse/vision tests + admission and session suites, 88 CPU, one GPU run.
 
-5. **M8 - serving contract** (after M7b; the request path must carry the image identity from day one).
-   - [ ] remove the `--vision` guard (`instance.cpp`, `validate_options`) and enable it in the CLI.
-   - [ ] request-side decode policy: inspect the image first; `max_decoded_pixels` derived from
+5. **M8 - serving contract** (done, `5a63c66c` + the schema-test commit).
+   - [x] remove the `--vision` guard (`instance.cpp`, `validate_options`) and enable it in the CLI.
+   - [x] request-side decode policy: inspect the image first; `max_decoded_pixels` derived from
      `--max-vision-tokens`; cap-as-reject at admission, never resize.
-   - [ ] refuse `--max-vision-tokens` > 4096 at startup by name (D7).
-   - [ ] OpenAI `image_url` + Anthropic image parts: streaming, multi-image, tools+images.
-   - [ ] `/v1/messages/count_tokens` expands images with the same geometry and matches Messages usage.
-   - [ ] review items: I2 startup wording, I3 prefill timing excludes encode, I4 vision-aware
+   - [x] refuse `--max-vision-tokens` > 4096 at startup by name (D7).
+   - [x] OpenAI `image_url` + Anthropic image parts: streaming, multi-image, tools+images (the
+     protocol layer was already media-generic; the Inkling-family translation is pinned by schema
+     cases, and the CLI ran an image prompt end to end).
+   - [x] `/v1/messages/count_tokens` expands images with the same geometry and matches Messages usage.
+   - [x] review items: I2 startup wording, I3 prefill timing excludes encode, I4 vision-aware
      recovery pricing.
-   - [ ] `docs/serving/options.md` cap wording; schema tests and docs in the same commits.
-   - Acceptance: schema tests; an end-to-end engine test with images; count_tokens parity.
+   - [x] `docs/serving/options.md` cap wording; schema tests in the same commits.
+   - Acceptance ran: the pinned-reference frontend golden, the Engine image route at tp1 and both
+     tp2 placements, 89 CPU, 60-prompt CLI image run. `--vision` on/off text identity is M10.
 
 6. **M10 - release gates** (needs the GPU window; harness prep can start now).
    - [ ] text bit-identical with the vision component present, `--vision` off and on: reference
