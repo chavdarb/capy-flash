@@ -23,6 +23,7 @@
 #include "ninfer/ops/rmsnorm_f32.h"
 #include "ninfer/ops/message_gate.h"
 #include "ninfer/ops/residual_mix.h"
+#include "ninfer/ops/scatter.h"
 
 #include <algorithm>
 #include <array>
@@ -298,6 +299,13 @@ void Forward<Arena>::embed(const RankTensors& ids, RankTensors& x) {
             ops::embedding(ids[at(r)], embedding_[at(r)], e[at(r)], s(r));
             ops::rmsnorm(e[at(r)], text(r).embedding_norm, config_.rms_norm_eps, false, x[at(r)],
                          s(r));
+            // The splice (execution/forward.h VisualSplice): the merged tower rows replace the
+            // placeholder columns after the norm, exactly as the tower wrote them - they bypass
+            // embed_norm (tools/inkling2_vision/README.md answer (a)). With no splice this runs
+            // no op, so every text-only route is bit-identical.
+            if (const auto* visual = r_[at(r)].visual; visual != nullptr) {
+                ops::scatter(visual->embeddings, visual->columns, x[at(r)], s(r));
+            }
         }
     });
 }

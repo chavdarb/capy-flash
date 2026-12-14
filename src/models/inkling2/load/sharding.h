@@ -37,6 +37,9 @@ namespace ninfer::models::inkling2::loading {
 //               drafter's anchor) and the DFlash2 drafter's dflash2/candidate_selector/
 //               {predecessor,successor}_codebook (17 rows per proposal). One copy in mapped
 //               page-locked host memory that every rank reads in place over PCIe.
+//   SingleDevice  at tp 2, every `vision/` parameter: the whole tower on the device of
+//               options.vision_rank, the one rank whose encoder runs it (execution/vision.h);
+//               the merged embeddings reach the other rank through the prefill handoff.
 //
 // The drafter (mtp/, given its config) splits like a Text layer: Rows attention/query by query
 // heads, attention/{key,value,context_key,context_value} by KV heads, mlp/{gate,up} in halves,

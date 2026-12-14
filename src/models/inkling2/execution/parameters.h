@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "core/weight_view.h"
+#include "models/inkling2/execution/vision_parameters.h"
 #include "models/inkling2/model.h"
 #include "ninfer/ops/weight_input.h"
 
@@ -114,6 +115,10 @@ public:
     const Model& model;
     const int device;
     TextParameters text;
+    // The Vision tower of a --vision Model, on the one rank that holds it: every `vision/`
+    // parameter is SingleDevice (load/sharding.h), so this is absent exactly where the tower
+    // is not resident, as Qwen's Parameters.vision is (models/qwen3_5/execution/parameters.cpp).
+    std::optional<VisionParameters> vision;
 };
 
 } // namespace ninfer::models::inkling2::execution

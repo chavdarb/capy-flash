@@ -53,6 +53,10 @@ private:
 // The DFlash2 drafter of the `dflash2` component (weights.h, dflash2/ names).
 [[nodiscard]] DFlash2Weights bind_dflash2(Bindings& bindings, const draft::DFlash2Config& config,
                                           const TextConfig& text);
+// The Vision tower of the `vision` component (weights.h, vision/ names). Binds every vision
+// parameter the config describes and refuses, by name, a component tensor set that differs from
+// it: a missing or an unexpected `vision/` logical parameter throws, at any tower depth.
+[[nodiscard]] VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config);
 
 // The views of one device; a HostFile parameter keeps an empty view, as below.
 [[nodiscard]] std::vector<BoundWeight>

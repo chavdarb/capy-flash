@@ -67,6 +67,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->weights.dflash2 =
             loading::bind_dflash2(bindings, *out->config.dflash2, out->config.text);
     }
+    if (out->config.vision) {
+        out->weights.vision = loading::bind_vision(bindings, *out->config.vision);
+    }
     loading::install_shard_resolver(binder, bindings.weights, out->config.text, options,
                                     out->config.draft ? &*out->config.draft : nullptr,
                                     out->config.dflash2 ? &*out->config.dflash2 : nullptr);

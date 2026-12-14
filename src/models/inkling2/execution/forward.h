@@ -93,6 +93,18 @@ struct FeatureSink {
 
 class PrefetchLane; // prefetch_lane.h
 
+// The merged Vision embeddings a prefill call embeds in place of image placeholder tokens:
+// `embeddings` BF16 [H, V] on this rank's device (at tp 2 both ranks hold the same values through
+// the prefill handoff, M7), `columns` device I32 [V]: the call's chunk-relative column each row
+// replaces (the image's placeholder run). embed() applies the splice after the embedding norm by
+// scattering: the merged tower outputs are already Text hidden states, so the visual rows bypass
+// embed_norm and are written exactly (tools/inkling2_vision/README.md answer (a)). A text-only
+// call leaves `visual` null: embed() then runs the same ops on the same columns, bit-identical.
+struct VisualSplice {
+    Tensor embeddings; // BF16 [H, V]
+    Tensor columns;    // device I32 [V], the call's columns the rows replace
+};
+
 // One rank's operands. `config` is the rank's geometry (shard_text_config at tp 2, the logical
 // config at one device); `device` is the CUDA device (read at tp 2); `state`, `positions` and
 // `features` are read only when executing. With `record` (a speculative verification call) every
@@ -112,6 +124,7 @@ struct ForwardRank {
     const ConvRecord* record     = nullptr;
     const FeatureSink* features  = nullptr;
     const PrefetchLane* prefetch = nullptr;
+    const VisualSplice* visual   = nullptr; // a Vision prefill call (forward/visit.h embed)
 };
 
 // The two-device transport of an executing tp 2 forward.
