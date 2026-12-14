@@ -310,6 +310,35 @@ ninfer_add_test(ninfer_inkling2_vision_splice_test
 set_tests_properties(ninfer_inkling2_vision_splice_test PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
+# The M7 Vision admission and prefill-host math (program/vision_prefill.h): the per-item ceiling
+# and its under-permission-only clamp, the cap-derived decoder pixel bound, the startup workspace
+# plan (encode peak + aligned handoff, receiver handoff-only), the chunk-cap walk and its reuse
+# base, the suffix use spans and priced work, and the plan-time re-checks of runs, payloads and
+# the registered bound. All pure host functions; CPU only.
+ninfer_add_test(ninfer_inkling2_vision_admission_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_admission.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime ninfer_inkling2_frontend)
+
+# The M7 Vision prefill session on real tower weights: construction contract, lazy per-item
+# encode, tp 2 merged-row handoff, the straddling chunk and payload release through the real
+# media carrier. Any artifact converted with the `vision` component works (the tower geometry is
+# read from it): point NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT at the synthetic one
+# (tools/capy_flash/make_test_inkling2_artifact.sh); without it the test skips (77). Expected
+# red on a GPU until the two pinned pending kernels land (test header, the M6 precedent).
+# CUDA device.
+set(NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT "" CACHE FILEPATH
+  "Inkling 2 artifact with the vision component for ninfer_inkling2_vision_session_test")
+set(inkling2_vision_synth_args)
+if(NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT)
+  set(inkling2_vision_synth_args --artifact "${NINFER_TEST_INKLING2_VISION_SYNTH_ARTIFACT}")
+endif()
+ninfer_add_test(ninfer_inkling2_vision_session_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_vision_session.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime ninfer_inkling2_frontend
+  ARGS ${inkling2_vision_synth_args})
+set_tests_properties(ninfer_inkling2_vision_session_test PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
 # The npz reader (tests/models/inkling2/npz_reader.h) against every committed fixture: all 103 npz
 # files re-hashed to the manifest SHA-256s, every member's dtype and shape pinned to the manifest,
 # the arrays the embedded header also carries compared bit for bit, the FP64 merged oracle read

@@ -40,6 +40,7 @@ set(NINFER_CPU_TESTS
   ninfer_inkling2_config_test
   ninfer_inkling2_vision_config_test
   ninfer_inkling2_vision_control_tables_test
+  ninfer_inkling2_vision_admission_test
   ninfer_inkling2_vision_image_test
   ninfer_inkling2_npz_reader_test
   ninfer_inkling2_shard_map_test

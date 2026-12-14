@@ -114,6 +114,12 @@ VisionConfig tower_config() {
     };
 }
 
+// The M7 cap wiring: the house decode under the registered 4096-merged-token ceiling, whose
+// acquisition Policy the cap-derived decoder pixel bound bounds (frontend/image.h).
+frontend::DecodedImage decode_capped(std::span<const std::uint8_t> bytes) {
+    return frontend::decode_image(tower_config(), bytes, frontend::kMaximumVisionItemMergedTokens);
+}
+
 std::vector<std::uint8_t> read_file(const std::string& path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) { fail("cannot open the committed fixture " + path); }
@@ -321,7 +327,7 @@ void check_format_detection() {
                 "the truncated WebP prefix is not the RIFF + WEBP header");
         refuses_short_webp(prefix, "prefix of the committed WebP fixture");
         try {
-            (void)frontend::decode_image(prefix);
+            (void)decode_capped(prefix);
             fail("a " + std::to_string(length) + "-byte WebP prefix reached the decoder");
         } catch (const frontend::ImageError& error) {
             require(error.kind() == frontend::ImageErrorKind::InvalidMedia,
@@ -367,7 +373,7 @@ void check_format_detection() {
          {std::vector<std::uint8_t>(png.begin(), png.begin() + 40),
           std::vector<std::uint8_t>{0xff, 0xd8, 0xff, 0x00, 0x01, 0x02, 0x03}}) {
         try {
-            (void)frontend::decode_image(corrupt);
+            (void)decode_capped(corrupt);
             fail("corrupt image bytes decoded");
         } catch (const frontend::ImageError& error) {
             require(error.kind() == frontend::ImageErrorKind::InvalidMedia,
@@ -380,7 +386,7 @@ void check_format_detection() {
 
 void check_png_bit_exact() {
     const std::vector<std::uint8_t> bytes = fixture("img_small.png");
-    const frontend::DecodedImage image    = frontend::decode_image(bytes);
+    const frontend::DecodedImage image    = decode_capped(bytes);
     if (image.width != 40 || image.height != 40 || image.rgb.size() != 40 * 40 * 3) {
         fail("the PNG fixture did not decode as 40 x 40 RGB8");
     }
@@ -402,7 +408,7 @@ void check_odd_png_bit_exact() {
     // inkling2_vision/img_odd_{image,pixels}.npz), so the PNG path is bit-exact against them,
     // pad included.
     const std::vector<std::uint8_t> bytes = fixture("img_odd.png");
-    const frontend::DecodedImage image    = frontend::decode_image(bytes);
+    const frontend::DecodedImage image    = decode_capped(bytes);
     if (image.width != 129 || image.height != 61 || image.rgb.size() != 61 * 129 * 3) {
         fail("the odd-size PNG fixture did not decode as 129 x 61 RGB8");
     }
@@ -419,8 +425,8 @@ void check_odd_png_bit_exact() {
 void check_webp_lossless_matches_png() {
     const std::vector<std::uint8_t> png    = fixture("img_small.png");
     const std::vector<std::uint8_t> webp   = fixture("img_small.webp");
-    const frontend::DecodedImage from_png  = frontend::decode_image(png);
-    const frontend::DecodedImage from_webp = frontend::decode_image(webp);
+    const frontend::DecodedImage from_png  = decode_capped(png);
+    const frontend::DecodedImage from_webp = decode_capped(webp);
     if (from_webp.width != 40 || from_webp.height != 40 || from_webp.rgb.size() != 4800) {
         fail("the lossless WebP fixture did not decode as 40 x 40 RGB8");
     }
@@ -454,7 +460,7 @@ void check_grayscale_duplication() {
     constexpr std::string_view kExpectedRgb24Sha256 =
         "df6063cfc5f6c6b40059bc29726b281ee16cdb27ce5c7ede25f736caa27648ec";
     const std::vector<std::uint8_t> bytes = fixture("img_small_gray.png");
-    const frontend::DecodedImage image    = frontend::decode_image(bytes);
+    const frontend::DecodedImage image    = decode_capped(bytes);
     if (image.width != 40 || image.height != 40 || image.rgb.size() != 4800) {
         fail("the grayscale PNG fixture did not decode as 40 x 40 RGB8");
     }
@@ -485,7 +491,7 @@ void check_jpeg_smoke() {
     // Lossy by design: no golden pins JPEG bits. Smoke-qualified means it decodes at the
     // fixture's dimensions and produces a fully finite payload inside the normalized range.
     const std::vector<std::uint8_t> bytes = fixture("img_small.jpg");
-    const frontend::DecodedImage image    = frontend::decode_image(bytes);
+    const frontend::DecodedImage image    = decode_capped(bytes);
     if (image.width != 40 || image.height != 40 || image.rgb.size() != 4800) {
         fail("the JPEG fixture did not decode as 40 x 40 RGB8");
     }
@@ -613,8 +619,8 @@ void check_caps() {
                 "the zero ceiling refused with the wrong kind");
     }
     const std::vector<std::uint8_t> png = fixture("img_small.png");
-    if (frontend::prepare_image_item(tower_config(), frontend::decode_image(png).view(), 1)
-            .grid.width != 1) {
+    if (frontend::prepare_image_item(tower_config(), decode_capped(png).view(), 1).grid.width !=
+        1) {
         fail("the 40 x 40 fixture did not fit a ceiling of one tile");
     }
 }
@@ -649,7 +655,7 @@ void check_video_refusal() {
         fail("the animated WebP fixture did not pass the format gate");
     }
     try {
-        (void)frontend::decode_image(animated);
+        (void)decode_capped(animated);
         fail("the animated WebP fixture decoded a frame");
     } catch (const frontend::ImageError& error) {
         require(error.kind() == frontend::ImageErrorKind::InvalidMedia,
