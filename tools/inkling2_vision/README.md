@@ -235,22 +235,22 @@ artifact (`/data/models/artifacts/inkling2-mini-real.ninfer`, tp 2, 2026-12-14):
 
 | stage | oracle bf16 vs fp64 | 1.25× bound | capy vs fp64 | capy vs BF16 golden |
 |---|---|---|---|---|
-| embed | 2.726e-03 | 3.408e-03 | 2.726e-03 | 7.736e-05 |
-| prenorm | 2.965e-03 | 3.707e-03 | 2.965e-03 | 9.523e-05 |
-| layer0_ln1 | 3.398e-03 | 4.248e-03 | 3.397e-03 | 1.288e-04 |
-| layer0_attn | 3.557e-03 | 4.446e-03 | 3.539e-03 | 1.371e-03 |
-| layer0_ln2 | 3.849e-03 | 4.812e-03 | 3.848e-03 | 4.681e-04 |
-| layer0_mlp | 3.451e-03 | 4.314e-03 | 3.433e-03 | 1.277e-03 |
-| layer0_out | 3.790e-03 | 4.737e-03 | 3.787e-03 | 6.403e-04 |
-| layer11_out | 9.143e-03 | 1.143e-02 | 9.101e-03 | 5.025e-03 |
-| layer22_out | 1.243e-02 | 1.554e-02 | 1.257e-02 | 7.936e-03 |
-| merger_fc1 | 1.225e-02 | 1.531e-02 | 1.239e-02 | 8.220e-03 |
-| merger_gelu | 1.280e-02 | 1.600e-02 | 1.292e-02 | 8.680e-03 |
-| merged | 1.0241e-02 | 1.2801e-02 | 1.0318e-02 | — |
+| embed | 2.726e-03 | 3.408e-03 | 2.714e-03 | 8.730e-04 |
+| prenorm | 2.965e-03 | 3.707e-03 | 2.958e-03 | 8.347e-04 |
+| layer0_ln1 | 3.398e-03 | 4.248e-03 | 3.391e-03 | 1.008e-03 |
+| layer0_attn | 3.557e-03 | 4.446e-03 | 3.553e-03 | 2.446e-03 |
+| layer0_ln2 | 3.849e-03 | 4.812e-03 | 3.723e-03 | 1.746e-03 |
+| layer0_mlp | 3.451e-03 | 4.314e-03 | 3.156e-03 | 2.441e-03 |
+| layer0_out | 3.790e-03 | 4.737e-03 | 3.774e-03 | 1.332e-03 |
+| layer11_out | 9.143e-03 | 1.143e-02 | 9.065e-03 | 5.503e-03 |
+| layer22_out | 1.243e-02 | 1.554e-02 | 1.235e-02 | 8.297e-03 |
+| merger_fc1 | 1.225e-02 | 1.531e-02 | 1.219e-02 | 8.538e-03 |
+| merger_gelu | 1.280e-02 | 1.600e-02 | 1.274e-02 | 9.003e-03 |
+| merged | 1.0241e-02 | 1.2801e-02 | 1.0180e-02 | — |
 
-Layer 0 is at the oracle's own BF16 error (embed and prenorm equal the base to three digits) and the
-deep stages are within 1.1% of it, so the tower is as close to exact arithmetic as the reference is;
-the residual growth is the reference's own BF16 spread, not a kernel difference.
+Every stage is at or below the oracle's own BF16 error, i.e. the candidate is slightly closer to
+exact arithmetic than the reference at every measured boundary; the growth with depth is the
+reference's own BF16 spread, not a kernel difference.
 
 **Why not "reproduce the BF16 golden bits at 2e-3".** That was the first M6 gate and it is not a
 valid criterion: the oracle's own BF16 error at `attn` is 3.557e-3 relative (fp64 vs its own bf16),
@@ -261,18 +261,22 @@ structure than to exact arithmetic, and it does not discriminate the rounding fo
 probabilities on the real tower gives attn 2.409e-3 versus the pinned 2.446e-3 (merged 1.0350e-2,
 both inside every bound).
 
-**Rounding forms that accuracy cannot decide are gated at the Op level.** The FP64 rule compares
+**Rounding forms that accuracy cannot decide are settled by the Op contract.** The FP64 rule compares
 distances to exact arithmetic; it cannot separate two correct-precision forms whose distance is below
-the reference's own noise. Two boundaries are pinned by their Op suites instead: the D=64
-packed-attention **three-way fixture** (bit-exact to the pinned BF16-unnormalized-exponential target
-at single-block lengths; FP32-probability and BF16-normalized forms both rejected, and eager
-attention is 7.8e-3 rel_l2 away in the merged output), and the position-embedding **cancellation
-fixture** (`ops::vision_pos_embed_add` rounds the interpolated vector to BF16 before the residual add;
-the fused single-round form is off by 3.9e-3 against a 1e-5 floor on operands where every product and
-partial sum is exact in FP32). Both were found by measurement: the position cast alone moves 11,390 of
-147,456 embedding values (8.82e-4) and stays inside every accuracy bound, which is why the tower's
-`embed` golden distance (now 7.7e-5, the patch projection's accumulation order) is a diagnostic rather
-than the gate.
+the reference's own noise. The D=64 packed-attention contract states its form (`include/ninfer/ops/
+softmax_attention.h`: BF16 inputs/output, FP32 scores, **exponents rounded to BF16 before P·V**, FP32
+denominator), and its **three-way fixture** enforces it (bit-exact to the pinned form at single-block
+lengths; FP32-probability and BF16-normalized forms rejected; eager attention is 7.8e-3 rel_l2 away
+in the merged output).
+
+The position embedding is the one deliberate deviation. The reference rounds the interpolated vector
+to BF16 before the residual add, but that cast is private arithmetic inside `ops::vision_pos_embed_add`
+— not an output — so under `docs/maintainer/op-development.md` §6.1 the contract is the fused
+`ideal = x + position` with an FP64 oracle, and the routes may fuse the add. Measured consequence: the
+tower's `embed` stage differs from the reference's materialization by 8.730e-4 (its FP64 distance,
+2.714e-3, is below both the oracle's own 2.726e-3 and the 3.408e-3 bound), and the cast alone moves
+11,390 of 147,456 values. The golden distance is therefore a diagnostic, not a gate; changing this
+boundary means changing the contract, not the kernel.
 
 ## Oracle provenance: installed vs `native_source`
 

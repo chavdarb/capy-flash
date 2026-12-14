@@ -31,14 +31,15 @@ placements), D=64 rope/packed attention + fused-bias linear (`e7b31983`; first r
 merged bound passed 1.0180e-2, 7/12 stages failed the original 2e-3 golden-parity gate, which sits
 inside the reference's own BF16 spread at attn and does not discriminate the FP32-prob variant — the
 criterion was then re-based on per-stage FP64 references: 11/11 stages pass and the tower test is
-green) and M4 ops routes. A second review session found one real semantic defect — the Op fused
-the interpolated position embedding into the residual add while the oracle rounds it to BF16 first
-(R10 in plan §5). It was a regression from the 2026-07-17 numerical audit `a10e568f`, which removed
-the cast from all three routes and rewrote the Op contract and its test oracle together; `4f42fe54`
-restores both and adds a cancellation fixture that rejects the fused form. The tower's `embed`
-distance to the golden drops 8.73e-4 → 7.74e-5; Qwen's token-level vision suites are the merge gate (`scaled_residual_add` complete; rope and packed attention register the
+green) and M4 ops routes (`scaled_residual_add` complete; rope and packed attention register the
 D=64 profiles with named kernel-pending throws) plus their qualification suites; each step was
-reviewed by a separate reviewer (all Critical/Important findings fixed). An **independent review**
+reviewed by a separate reviewer (all Critical/Important findings fixed). A second review session
+flagged the position-embedding staging cast (R10 in plan §5): the reference rounds the interpolated
+vector to BF16 before the residual add, while the Op fuses it. The owner's rule
+(`docs/maintainer/op-development.md` §6.1) makes that cast private arithmetic, so the fused
+FP64-oracle contract stays; a restore attempt (`4f42fe54`) was reverted (`2874d51a`) and the tower
+records the 8.730e-4 `embed` deviation as accepted — every stage is still at or below the oracle's
+own bf16-vs-fp64 error. An **independent review**
 (2026-12-14) of the plan against the issue and the code raised two release blockers now reconciled in
 plan §5: (a) image-aware prefix identity (token-only identity can splice another image's cached
 state; image-bearing prompts are not reuse-eligible until M7b) and (b) two numerics corrections —
@@ -107,10 +108,11 @@ ninfer_gpu_memory`); one model and one tower at a time; one uninterrupted block.
    `stage_acceptance` (re-derived on CPU from the committed `val6x6_*_ref32.npz` by
    `test_inkling2_npz_reader`).
    *Landed and green:* the session test runs on the real artifact at both tp2 placements, and the
-   encoder test passes all 11 stages plus the merged bound (1.0318e-2 vs 1.2801e-2) after the posemb
-   boundary fix. Layer 0 is at the oracle's own bf16-vs-fp64 error (embed 2.726e-3 = base, attn
-   3.539e-3 vs 3.557e-3) and the deep stages are within 1.1% of theirs (layer22 1.257e-2 vs
-   1.243e-2; merger_gelu 1.292e-2 vs 1.280e-2). The original 2e-3 golden-parity gate
+   encoder test passes all 11 stages plus the merged bound (1.0180e-2 vs 1.2801e-2) with the Op's
+   fused posemb contract. Every stage is at or below the oracle's own bf16-vs-fp64 error (embed
+   2.714e-3 vs 2.726e-3, attn 3.553e-3 vs 3.557e-3, layer22 1.235e-2 vs 1.243e-2, merger_gelu
+   1.274e-2 vs 1.280e-2); the `embed` golden distance (8.730e-4) is the reference's staging cast,
+   an accepted deviation (R10). The original 2e-3 golden-parity gate
    was rejected by measurement (it sits inside the reference's own BF16 spread and does not
    discriminate FP32 probabilities: 2.409e-3 vs 2.446e-3); the op three-way fixture carries the
    attention semantics. Residual
