@@ -77,4 +77,55 @@ PromptLayout inspect_prompt_layout(std::span<const int> ids, std::span<const Cha
     return layout;
 }
 
+std::vector<std::size_t> image_expansion_lengths(std::span<const VisionGrid> images) {
+    std::vector<std::size_t> lengths;
+    lengths.reserve(images.size());
+    for (const VisionGrid& image : images) {
+        if (image.temporal != 1) {
+            throw std::invalid_argument(
+                "image placeholder runs cover one frame: a multi-frame grid is video");
+        }
+        lengths.push_back(static_cast<std::size_t>(merged_token_count(image)));
+    }
+    return lengths;
+}
+
+std::vector<ImageTokenRun> image_token_runs(std::span<const TokenId> ids, std::int32_t placeholder,
+                                            std::span<const VisionGrid> images) {
+    const std::vector<std::size_t> lengths = image_expansion_lengths(images);
+    // The images consume the placeholder tokens in prompt order, each taking its expansion length
+    // from where the previous image stopped: the reference processor concatenates the expanded runs
+    // (`processing_inkling2.py`, `replace_image_token`) and scatters the tower's merged vectors
+    // into them sequentially, so two adjacent images form one run the two images split between
+    // them.
+    std::vector<ImageTokenRun> runs;
+    runs.reserve(images.size());
+    std::size_t cursor = 0;
+    for (std::size_t image = 0; image < images.size(); ++image) {
+        while (cursor < ids.size() && ids[cursor] != placeholder) {
+            ++cursor; // text between this image's run and the previous one
+        }
+        std::size_t end = cursor;
+        while (end < ids.size() && ids[end] == placeholder) { ++end; }
+        if (end - cursor < lengths[image]) {
+            throw std::invalid_argument(
+                "image placeholder run does not match its grid: " + std::to_string(end - cursor) +
+                " tokens at " + std::to_string(cursor) + ", image " + std::to_string(image) +
+                " needs " + std::to_string(lengths[image]));
+        }
+        // A run longer than this image needs is shared with the next image (adjacent images),
+        // which the next round consumes; a surplus no image consumes fails the scan below.
+        runs.push_back(ImageTokenRun{
+            .token_begin = cursor, .token_count = lengths[image], .item_index = image});
+        cursor += lengths[image];
+    }
+    // A placeholder the prompt holds after the last image is a run with no image behind it.
+    for (std::size_t index = cursor; index < ids.size(); ++index) {
+        if (ids[index] == placeholder) {
+            throw std::invalid_argument("prompt holds more image placeholder runs than images");
+        }
+    }
+    return runs;
+}
+
 } // namespace ninfer::models::inkling2::frontend

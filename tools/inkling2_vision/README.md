@@ -17,6 +17,13 @@ OMP_NUM_THREADS=4 python tools/inkling2_vision/golden.py \
 
 # verify: regenerate into a temp dir and SHA-256-compare every committed file against manifest.json
 OMP_NUM_THREADS=4 python tools/inkling2_vision/golden.py ... --verify   # nonzero exit on any mismatch
+
+# the C++ test header: embed the table/payload/norm arrays of these fixtures for
+# tests/models/inkling2/test_inkling2_vision_control_tables.cpp (the committed npz files stay the
+# authority; the test rehashes them and refuses a header that drifted)
+python3 tools/inkling2_vision/embed_golden_header.py \
+    | clang-format --assume-filename=inkling2_vision_golden.h \
+    > tests/fixtures/inkling2_vision/inkling2_vision_golden.h
 ```
 
 Bit-reproducibility requires the versions recorded in the manifest header (`transformers` 5.27.1,

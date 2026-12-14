@@ -22,4 +22,5 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/state/conv_record.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/state/visit_state.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/speculative/round.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/vision_control.cpp"
 )

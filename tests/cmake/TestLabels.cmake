@@ -39,6 +39,7 @@ set(NINFER_CPU_TESTS
   ninfer_http_transport_test
   ninfer_inkling2_config_test
   ninfer_inkling2_vision_config_test
+  ninfer_inkling2_vision_control_tables_test
   ninfer_inkling2_shard_map_test
   ninfer_inkling2_frontend_contract_test
   ninfer_inkling2_frontend_test
