@@ -23,6 +23,7 @@
 #include "models/glimmer/state/kv_state.h"
 #include "models/glimmer/vision_layout.h"
 #include "models/lanes/logit_columns.h"
+#include "models/lanes/tp2_transport.h"
 #include "models/load_options.h"
 #include "models/vision/prefill_session.h"
 #include "ninfer/ops/allreduce.h"
@@ -150,9 +151,8 @@ public:
                        .max_row_columns   = std::int32_t(layout_.round_columns),
                        .max_context       = layout_.capacity};
         if (tp_ == 2) {
-            const bool peer_access = execution_.peer_access;
             events_.emplace(execution_);
-            if (!peer_access) {
+            if (lanes::tp2_uses_host_exchange(execution_.peer_access)) {
                 // Page-locked once, for the widest call (the prefill chunk, or a step of every
                 // lane) and the widest logits. Chunks of 1 MiB: each chunk's host-to-device leg
                 // overlaps the next chunk's device-to-host leg.
