@@ -150,7 +150,7 @@ public:
                        .max_row_columns   = std::int32_t(layout_.round_columns),
                        .max_context       = layout_.capacity};
         if (tp_ == 2) {
-            const bool peer_access = ops::enable_peer_access(execution_);
+            const bool peer_access = execution_.peer_access;
             events_.emplace(execution_);
             if (!peer_access) {
                 // Page-locked once, for the widest call (the prefill chunk, or a step of every

@@ -113,10 +113,11 @@ void ProgramImpl::construct_tensor_parallel(
             // only staged without P2P: with peer access it is a direct device-to-device copy and
             // faster than two host hops (more than twice the prefill throughput on a P2P board).
             // So with P2P the direct copy stays.
-            // enable_peer_access() only reports here: the Engine enabled it already, idempotently.
-            // With peer access and no HostExchange the split-phase sums take ops::PeerLanes (the
-            // direct copy on a side stream per rank), as eager_transport.h decides.
-            const bool peer_access        = ops::enable_peer_access(*execution_context);
+            // The Engine publishes the effective peer-access fact on ExecutionContext; the
+            // decision table below reads it. With peer access and no HostExchange the split-phase
+            // sums take ops::PeerLanes (the direct copy on a side stream per rank), as
+            // eager_transport.h decides.
+            const bool peer_access        = execution_context->peer_access;
             const Tp2EagerTransport eager = tp2_eager_transport(peer_access);
             if (eager.host_exchange) {
                 // All of its page-locked memory now, for the widest prompt chunk, round and

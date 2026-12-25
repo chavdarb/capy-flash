@@ -142,7 +142,7 @@ public:
         lane_row_.assign(lanes_, -1);
         rows_host_.assign(lanes_, 0);
         if (tp_ == 2) {
-            const bool peer_access = ops::enable_peer_access(execution_);
+            const bool peer_access = execution_.peer_access;
             events_.emplace(execution_);
             if (!peer_access) {
                 // Page-locked once, for the widest call (the prefill chunk, or a round of every
