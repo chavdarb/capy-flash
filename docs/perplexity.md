@@ -67,6 +67,12 @@ metric and report are unchanged; the report's `execution` block adds `tp` and `d
 copy on each GPU, with identical scores ([serving guide](serving/options.md#two-gpus)); the report's
 `execution` block then adds `"embedding_host": true`.
 
+`--no-tp-p2p` disables direct peer access at `--tp 2`, reusing the existing non-P2P transports.
+Without the flag, the Engine automatically uses driver-gated P2P when both GPUs support it. The
+flag takes precedence over `NINFER_TP_P2P`, which accepts the strict case-sensitive values `auto`
+or `off` and stops startup on any other value. At `--tp 1` the flag is accepted and ignored. The
+choice is fixed for the Engine's lifetime.
+
 As for every `--tp 2` run, the Main KV types are `bf16` and `int8` only, so the default `fp8` is
 rejected at startup. The split projections sum their halves in a different order and round each
 partial to BF16, so a tp 2 perplexity is close to a single-GPU one of the same artifact but not

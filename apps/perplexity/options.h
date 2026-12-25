@@ -26,6 +26,7 @@ struct Options {
     ninfer::KvCacheStorage kv           = ninfer::KvCacheStorage::Fp8E4M3Row256;
     bool quick                          = false;
     bool embedding_host                 = false;
+    std::optional<bool> allow_peer_access;
     ninfer::product::LogLevel log_level = ninfer::product::LogLevel::Info;
 };
 
