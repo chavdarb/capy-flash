@@ -911,7 +911,7 @@ int parity() {
     artifact::Reader reader(path);
 
     ExecutionContext execution({0, 1});
-    (void)ops::enable_peer_access(execution);
+    (void)ops::apply_peer_access(execution, true);
     const ops::PeerEvents events(execution);
 
     auto single =
@@ -997,7 +997,7 @@ int consistency() {
     }
     artifact::Reader reader(path);
     ExecutionContext execution({0, 1});
-    (void)ops::enable_peer_access(execution);
+    (void)ops::apply_peer_access(execution, true);
     const ops::PeerEvents events(execution);
     auto model =
         qwen::materialize_model(qwen::plan_load(reader, models::LoadOptions{.tp = 2}), execution);

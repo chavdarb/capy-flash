@@ -220,7 +220,7 @@ int run(const std::filesystem::path& artifact, const std::filesystem::path& refe
     }
     std::optional<ops::PeerEvents> events;
     if (tp == 2) {
-        (void)ops::enable_peer_access(execution);
+        (void)ops::apply_peer_access(execution, true);
         events.emplace(execution);
     }
     // The widest append: the prompt, or the columns between two anchors.

@@ -359,7 +359,7 @@ int splice(const Options& options) {
     ExecutionContext execution(devices);
     std::optional<ops::PeerEvents> events;
     std::optional<ops::HostExchange> exchange;
-    const bool peer = tp == 2 && ops::enable_peer_access(execution);
+    const bool peer = tp == 2 && ops::apply_peer_access(execution, true).active;
     if (tp == 2) { events.emplace(execution); }
     const auto model                  = load_model(options, execution, 0);
     const ink::TextConfig& config     = model->config().text;

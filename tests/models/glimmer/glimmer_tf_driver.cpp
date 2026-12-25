@@ -323,7 +323,7 @@ public:
         for (int d = 0; d < tp; ++d) { devices.push_back(d); }
         execution_.emplace(devices);
         if (tp == 2) {
-            peer_ = ops::enable_peer_access(*execution_);
+            peer_ = ops::apply_peer_access(*execution_, true).active;
             events_.emplace(*execution_);
         }
         reader_.emplace(artifact);
