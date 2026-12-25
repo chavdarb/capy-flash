@@ -88,6 +88,12 @@ ninfer_add_op_test(ninfer_decode_policy_routes_test
   LIBRARIES ninfer_ops
   NEEDS_SOURCE_DIR)
 
+# The peer-access policy entry point against the real CUDA runtime; skips with fewer than two
+# devices or without peer-access capability.
+ninfer_add_op_test(ninfer_peer_access_policy_cuda_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_access_policy_cuda.cpp"
+  LIBRARIES ninfer_ops)
+
 # The prefill exchange receives by kernel on a pair without peer access by default; the same test with
 # NINFER_TP_XIN_KERNEL=0 keeps the copy-engine path covered. Skips with fewer than two GPUs like the test.
 add_test(NAME ninfer_allreduce_f32_copy_test COMMAND ninfer_allreduce_f32_test)

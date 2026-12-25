@@ -73,6 +73,7 @@ set(NINFER_CPU_TESTS
   ninfer_openai_responses_test
   ninfer_openai_schema_test
   ninfer_output_constraint_test
+  ninfer_peer_access_policy_test
   ninfer_perplexity_evaluation_test
   ninfer_perplexity_options_test
   ninfer_prefill_miss_dump_test

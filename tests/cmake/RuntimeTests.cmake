@@ -26,6 +26,10 @@ ninfer_add_test(ninfer_sampling_defaults_test
 ninfer_add_test(ninfer_tp2_eager_transport_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tp2_eager_transport.cpp")
 
+# The peer-access policy matrix, host only (header-only, no CUDA).
+ninfer_add_test(ninfer_peer_access_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_peer_access_policy.cpp")
+
 # The sliced tp 2 prefill's column-slice plan, host only (header-only, no CUDA).
 ninfer_add_test(ninfer_tp2_prefill_slices_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tp2_prefill_slices.cpp")

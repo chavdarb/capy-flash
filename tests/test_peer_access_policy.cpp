@@ -5,6 +5,7 @@
 #include "ops/common/peer_access_policy.h"
 
 #include <array>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <string>
@@ -199,8 +200,8 @@ PeerAccessOps make_ops() {
 }
 
 PeerAccessStatuses make_statuses() {
-    return PeerAccessStatuses{kSuccess,     kAlreadyEnabled,   kNotEnabled,
-                              kMapFailed,   kMemoryAllocation, kTooManyPeers};
+    return PeerAccessStatuses{kSuccess,   kAlreadyEnabled,   kNotEnabled,
+                              kMapFailed, kMemoryAllocation, kTooManyPeers};
 }
 
 int check(bool condition, const std::string& message) {
@@ -219,6 +220,28 @@ int check_default_inactive(const PeerAccessResult& result, const std::string& la
     return failures;
 }
 
+int check_fields(const PeerAccessResult& result, bool active, bool disabled,
+                 bool mapping_failed, int failure_status, const std::string& label) {
+    int failures = 0;
+    failures += check(result.active == active, label + ": active");
+    failures += check(result.disabled_by_configuration == disabled,
+                      label + ": disabled_by_configuration");
+    failures += check(result.mapping_failed == mapping_failed, label + ": mapping_failed");
+    failures += check(result.failure_status == failure_status, label + ": failure_status");
+    return failures;
+}
+
+int check_warning(const PeerAccessResult& result, const std::vector<std::string>& needles,
+                  const std::string& label) {
+    int failures = 0;
+    failures += check(!result.warning.empty(), label + ": warning empty");
+    for (const std::string& needle : needles) {
+        failures += check(result.warning.find(needle) != std::string::npos,
+                          label + ": warning lacks '" + needle + "': " + result.warning);
+    }
+    return failures;
+}
+
 int check_calls(const std::vector<std::string>& expected, const std::string& label) {
     const std::vector<std::string>& actual = fake().calls;
     if (actual == expected) { return 0; }
@@ -232,9 +255,9 @@ int check_calls(const std::vector<std::string>& expected, const std::string& lab
 } // namespace
 
 int main() {
-    const PeerAccessOps ops         = make_ops();
+    const PeerAccessOps ops           = make_ops();
     const PeerAccessStatuses statuses = make_statuses();
-    int failures                    = 0;
+    int failures                      = 0;
 
     // Disabled tp 2, clean disable: no probe and no enable; save device, synchronize both devices,
     // disable both directions, restore the previous device.
@@ -242,10 +265,7 @@ int main() {
         reset_fake(0);
         const PeerAccessResult result =
             apply_peer_access_policy(2, 0, 1, false, ops, statuses);
-        failures += check(!result.active, "disabled clean: active");
-        failures += check(result.disabled_by_configuration, "disabled clean: disabled_by_configuration");
-        failures += check(!result.mapping_failed, "disabled clean: mapping_failed");
-        failures += check(result.failure_status == 0, "disabled clean: failure_status");
+        failures += check_fields(result, false, true, false, 0, "disabled clean");
         failures += check(result.warning.empty(), "disabled clean: warning");
         failures += check(!fake().has_call("can_access_peer"), "disabled clean: probe called");
         failures += check(!fake().has_call("enable_peer_access"), "disabled clean: enable called");
@@ -272,24 +292,118 @@ int main() {
         fake().disable_status = {kNotEnabled, kNotEnabled};
         const PeerAccessResult result =
             apply_peer_access_policy(2, 0, 1, false, ops, statuses);
-        failures += check(!result.active, "disabled not_enabled: active");
-        failures += check(result.disabled_by_configuration, "disabled not_enabled: disabled");
+        failures += check_fields(result, false, true, false, 0, "disabled not_enabled");
         failures += check(result.warning.empty(), "disabled not_enabled: warning not empty");
         failures += check(fake().count_call("clear_last_error") == 2,
                           "disabled not_enabled: clear_last_error calls");
+        failures += check(!fake().has_call("can_access_peer") &&
+                              !fake().has_call("enable_peer_access"),
+                          "disabled not_enabled: probe or enable called");
         failures += check(fake().sticky_error == kSuccess,
                           "disabled not_enabled: sticky error left set");
         failures += check(fake().current_device == 0,
                           "disabled not_enabled: device not restored");
     }
 
+    // Disabled tp 2, PeerAccessNotEnabled tolerated when the clear returns success.
+    {
+        reset_fake(0);
+        fake().disable_status = {kNotEnabled, kNotEnabled};
+        fake().clear_override = kSuccess;
+        const PeerAccessResult result =
+            apply_peer_access_policy(2, 0, 1, false, ops, statuses);
+        failures += check_fields(result, false, true, false, 0, "disabled not_enabled clear success");
+        failures += check(result.warning.empty(),
+                          "disabled not_enabled clear success: warning not empty");
+        failures += check(fake().count_call("clear_last_error") == 2,
+                          "disabled not_enabled clear success: clear_last_error calls");
+        failures += check(fake().current_device == 0,
+                          "disabled not_enabled clear success: device not restored");
+    }
+
+    // Disabled tp 2, synchronization failure on device 1 warns, continues best-effort, and
+    // restores the previous device.
+    {
+        reset_fake(0);
+        fake().sync_status[1] = kUnexpected;
+        PeerAccessResult result;
+        bool threw = false;
+        try {
+            result = apply_peer_access_policy(2, 0, 1, false, ops, statuses);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        failures += check(!threw, "disabled sync failure: threw");
+        failures += check_fields(result, false, true, false, 0, "disabled sync failure");
+        failures += check_warning(result, {"device 1", "cudaErrorInjectedFailure",
+                                           "injected unexpected failure"},
+                                  "disabled sync failure");
+        failures += check(fake().count_call("disable_peer_access") == 2 &&
+                              fake().has_call("disable_peer_access:0->1") &&
+                              fake().has_call("disable_peer_access:1->0"),
+                          "disabled sync failure: did not continue to both directions");
+        failures += check(!fake().has_call("can_access_peer") &&
+                              !fake().has_call("enable_peer_access"),
+                          "disabled sync failure: probe or enable called");
+        failures += check(fake().current_device == 0,
+                          "disabled sync failure: device not restored");
+    }
+
+    // Disabled tp 2, unexpected disable failure on one direction warns naming the device and
+    // error, clears the sticky error, continues to the other direction, and restores the device.
+    {
+        reset_fake(0);
+        fake().disable_status = {kUnexpected, kSuccess};
+        PeerAccessResult result;
+        bool threw = false;
+        try {
+            result = apply_peer_access_policy(2, 0, 1, false, ops, statuses);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        failures += check(!threw, "disabled disable failure: threw");
+        failures += check_fields(result, false, true, false, 0, "disabled disable failure");
+        failures += check_warning(result, {"device 0", "cudaErrorInjectedFailure",
+                                           "injected unexpected failure"},
+                                  "disabled disable failure");
+        failures += check(fake().count_call("disable_peer_access") == 2 &&
+                              fake().has_call("disable_peer_access:1->0"),
+                          "disabled disable failure: did not continue to the other direction");
+        failures += check(fake().sticky_error == kSuccess,
+                          "disabled disable failure: sticky error left set");
+        failures += check(fake().current_device == 0,
+                          "disabled disable failure: device not restored");
+    }
+
+    // Disabled tp 2, clear_last_error returning a status different from both success and the
+    // observed status is an unexpected clearing failure and appends a warning.
+    {
+        reset_fake(0);
+        fake().disable_status = {kNotEnabled, kNotEnabled};
+        fake().clear_override = kUnexpected;
+        PeerAccessResult result;
+        bool threw = false;
+        try {
+            result = apply_peer_access_policy(2, 0, 1, false, ops, statuses);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        failures += check(!threw, "disabled clear failure: threw");
+        failures += check_fields(result, false, true, false, 0, "disabled clear failure");
+        failures += check_warning(result, {"devices 0 and 1", "cudaErrorInjectedFailure",
+                                           "injected unexpected failure"},
+                                  "disabled clear failure");
+        failures += check(fake().count_call("clear_last_error") == 2,
+                          "disabled clear failure: clear_last_error calls");
+        failures += check(fake().current_device == 0,
+                          "disabled clear failure: device not restored");
+    }
+
     // Allowed tp 2, both directions supported: probe both, enable both, restore the device.
     {
         reset_fake(0);
         const PeerAccessResult result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
-        failures += check(result.active, "allowed success: active");
-        failures += check(!result.disabled_by_configuration, "allowed success: disabled flag");
-        failures += check(!result.mapping_failed, "allowed success: mapping_failed");
+        failures += check_fields(result, true, false, false, 0, "allowed success");
         failures += check(result.warning.empty(), "allowed success: warning");
         failures += check(fake().enabled[0][1] && fake().enabled[1][0],
                           "allowed success: directions not enabled");
@@ -310,40 +424,153 @@ int main() {
         reset_fake(0);
         fake().enable_status = {kAlreadyEnabled, kAlreadyEnabled};
         const PeerAccessResult result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
-        failures += check(result.active, "already enabled: active");
+        failures += check_fields(result, true, false, false, 0, "already enabled");
         failures += check(result.warning.empty(), "already enabled: warning not empty");
         failures += check(fake().count_call("clear_last_error") == 2,
                           "already enabled: clear_last_error calls");
         failures += check(fake().current_device == 0, "already enabled: device not restored");
     }
 
-    // Allowed tp 2, unexpected clear return after AlreadyEnabled: warning accumulates, active stays
-    // true, and an injected restore failure also contributes a warning.
+    // Allowed tp 2, already enabled with a clear returning success: no warning.
+    {
+        reset_fake(0);
+        fake().enable_status  = {kAlreadyEnabled, kAlreadyEnabled};
+        fake().clear_override = kSuccess;
+        const PeerAccessResult result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        failures += check_fields(result, true, false, false, 0, "already enabled clear success");
+        failures += check(result.warning.empty(),
+                          "already enabled clear success: warning not empty");
+        failures += check(fake().count_call("clear_last_error") == 2,
+                          "already enabled clear success: clear_last_error calls");
+        failures += check(fake().current_device == 0,
+                          "already enabled clear success: device not restored");
+    }
+
+    // Allowed tp 2, unexpected clear return after AlreadyEnabled: warnings accumulate and the
+    // pair stays active.
     {
         reset_fake(0);
         fake().enable_status  = {kAlreadyEnabled, kAlreadyEnabled};
         fake().clear_override = kUnexpected;
-        const PeerAccessResult result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
-        failures += check(result.active, "already enabled clear failure: active");
-        failures += check(!result.warning.empty(),
-                          "already enabled clear failure: warning empty");
-        failures += check(result.warning.find("cudaErrorInjectedFailure") != std::string::npos,
-                          "already enabled clear failure: warning lacks error name");
+        PeerAccessResult result;
+        bool threw = false;
+        try {
+            result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        failures += check(!threw, "already enabled clear failure: threw");
+        failures += check_fields(result, true, false, false, 0, "already enabled clear failure");
+        failures += check_warning(result, {"cudaErrorInjectedFailure",
+                                           "injected unexpected failure"},
+                                  "already enabled clear failure");
+        failures += check(result.warning.find("; ") != std::string::npos,
+                          "already enabled clear failure: warnings did not accumulate");
         failures += check(fake().current_device == 0,
                           "already enabled clear failure: device not restored");
     }
+
+    // Allowed tp 2, restore failure after enabling both directions warns and still stays active.
     {
         reset_fake(0);
-        fake().current_device           = 2;
-        fake().set_device_status[2]     = kUnexpected;
+        fake().current_device       = 2;
+        fake().set_device_status[2] = kUnexpected;
         const PeerAccessResult result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
-        failures += check(result.active, "allowed restore failure: active");
+        failures += check_fields(result, true, false, false, 0, "allowed restore failure");
         failures += check(fake().enabled[0][1] && fake().enabled[1][0],
                           "allowed restore failure: directions not enabled");
-        failures += check(!result.warning.empty(), "allowed restore failure: warning empty");
-        failures += check(result.warning.find("device 2") != std::string::npos &&
-                              result.warning.find("cudaErrorInjectedFailure") != std::string::npos,
-                          "allowed restore failure: warning lacks device or error");
+        failures += check_warning(result, {"device 2", "cudaErrorInjectedFailure",
+                                           "injected unexpected failure"},
+                                  "allowed restore failure");
+    }
+
+    // Allowed tp 2, capability probe failure warns, restores the device, and returns inactive.
+    {
+        reset_fake(0);
+        fake().can_status[0] = kUnexpected;
+        const PeerAccessResult result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        failures += check_fields(result, false, false, false, 0, "probe failure");
+        failures += check_warning(result, {"devices 0 and 1", "cudaErrorInjectedFailure",
+                                           "injected unexpected failure"},
+                                  "probe failure");
+        failures += check(!fake().has_call("enable_peer_access"),
+                          "probe failure: enable called");
+        failures += check(fake().current_device == 0, "probe failure: device not restored");
+    }
+
+    // Allowed tp 2, asymmetric capability: zero enable calls, inactive, no warning.
+    for (const int asymmetric : {0, 1}) {
+        reset_fake(0);
+        fake().can_value[asymmetric] = 0;
+        const std::string label = "asymmetric probe " + std::to_string(asymmetric);
+        const PeerAccessResult result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        failures += check_fields(result, false, false, false, 0, label);
+        failures += check(result.warning.empty(), label + ": warning not empty");
+        failures += check(fake().count_call("can_access_peer") == 2, label + ": probe calls");
+        failures += check(!fake().has_call("enable_peer_access"), label + ": enable called");
+        failures += check(!fake().enabled[0][1] && !fake().enabled[1][0],
+                          label + ": direction enabled");
+        failures += check(fake().current_device == 0, label + ": device not restored");
+    }
+
+    // Allowed tp 2, each mapping-failure class rolls back the already-enabled direction and
+    // reports mapping_failed with the failing status.
+    for (const int failure : {kMapFailed, kMemoryAllocation, kTooManyPeers}) {
+        reset_fake(0);
+        fake().enable_status = {kSuccess, failure};
+        const std::string label = "mapping failure " + std::to_string(failure);
+        PeerAccessResult result;
+        bool threw = false;
+        try {
+            result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        failures += check(!threw, label + ": threw");
+        failures += check_fields(result, false, false, true, failure, label);
+        failures += check(result.warning.empty(), label + ": unexpected warning: " + result.warning);
+        failures += check(!fake().enabled[0][1] && !fake().enabled[1][0],
+                          label + ": enabled direction not rolled back");
+        failures += check_calls({"get_device",
+                                 "can_access_peer:0->1",
+                                 "can_access_peer:1->0",
+                                 "set_device:0",
+                                 "enable_peer_access:0->1",
+                                 "set_device:1",
+                                 "enable_peer_access:1->0",
+                                 "clear_last_error",
+                                 "set_device:0",
+                                 "disable_peer_access:0->1",
+                                 "clear_last_error",
+                                 "set_device:0"},
+                                label);
+        failures += check(fake().sticky_error == kSuccess, label + ": sticky error left set");
+        failures += check(fake().current_device == 0, label + ": device not restored");
+    }
+
+    // Allowed tp 2, a non-mapping enable failure rolls back, warns with the pair and error, and
+    // restores the device.
+    {
+        reset_fake(0);
+        fake().enable_status = {kSuccess, kUnexpected};
+        PeerAccessResult result;
+        bool threw = false;
+        try {
+            result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        failures += check(!threw, "enable failure: threw");
+        failures += check_fields(result, false, false, false, 0, "enable failure");
+        failures += check_warning(result, {"devices 0 and 1", "cudaErrorInjectedFailure",
+                                           "injected unexpected failure"},
+                                  "enable failure");
+        failures += check(!fake().enabled[0][1] && !fake().enabled[1][0],
+                          "enable failure: enabled direction not rolled back");
+        failures += check(fake().has_call("disable_peer_access:0->1"),
+                          "enable failure: rollback disable missing");
+        failures += check(fake().current_device == 0,
+                          "enable failure: device not restored");
     }
 
     // tp 1 and malformed pairs: no driver call, default result, empty warning.
@@ -363,6 +590,44 @@ int main() {
         const PeerAccessResult duplicate = apply_peer_access_policy(2, 0, 0, true, ops, statuses);
         failures += check_default_inactive(duplicate, "duplicate device");
         failures += check(fake().calls.empty(), "duplicate device: driver calls recorded");
+
+        reset_fake(0);
+        const PeerAccessResult duplicate_disabled =
+            apply_peer_access_policy(2, 0, 0, false, ops, statuses);
+        failures += check_default_inactive(duplicate_disabled, "duplicate device disabled");
+        failures += check(fake().calls.empty(), "duplicate device disabled: driver calls recorded");
+
+        reset_fake(0);
+        const PeerAccessResult negative = apply_peer_access_policy(2, -1, 1, true, ops, statuses);
+        failures += check_default_inactive(negative, "negative device");
+        failures += check(fake().calls.empty(), "negative device: driver calls recorded");
+
+        reset_fake(0);
+        const PeerAccessResult negative_disabled =
+            apply_peer_access_policy(2, 0, -1, false, ops, statuses);
+        failures += check_default_inactive(negative_disabled, "negative device disabled");
+        failures += check(fake().calls.empty(), "negative device disabled: driver calls recorded");
+    }
+
+    // Sequential policy calls in one process: Engine A allowed enables both directions, then a
+    // later Engine B disabled clears both with zero probe/enable calls.
+    {
+        reset_fake(0);
+        const PeerAccessResult enabled = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        failures += check_fields(enabled, true, false, false, 0, "sequential enable");
+        failures += check(fake().enabled[0][1] && fake().enabled[1][0],
+                          "sequential enable: directions not enabled");
+        fake().calls.clear();
+        const PeerAccessResult disabled = apply_peer_access_policy(2, 0, 1, false, ops, statuses);
+        failures += check_fields(disabled, false, true, false, 0, "sequential disable");
+        failures += check(disabled.warning.empty(), "sequential disable: warning not empty");
+        failures += check(!fake().has_call("can_access_peer") &&
+                              !fake().has_call("enable_peer_access"),
+                          "sequential disable: probe or enable called");
+        failures += check(!fake().enabled[0][1] && !fake().enabled[1][0],
+                          "sequential disable: directions still enabled");
+        failures += check(fake().current_device == 0,
+                          "sequential disable: device not restored");
     }
 
     std::cout << (failures != 0 ? "FAIL" : "OK") << " peer_access_policy\n";
