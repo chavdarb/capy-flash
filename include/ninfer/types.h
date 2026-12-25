@@ -1816,9 +1816,13 @@ struct LoadSummary {
     // Of host_released_bytes, the banks mapped from the artifact instead of read.
     std::uint64_t host_released_mapped_bytes = 0;
     std::vector<LoadDeviceSummary> devices; // One entry per tensor-parallel rank.
-    // tp 2: the driver granted direct peer access between the two devices. When false every
-    // cross-device transfer is staged through Host memory by CUDA. Always false at tp 1.
+    // tp 2: effective direct peer access between the two devices is active. False when disabled by
+    // configuration, driver-denied, mapping-failed, or at tp 1; then every cross-device transfer
+    // is staged through Host memory by CUDA. Always false at tp 1.
     bool peer_access = false;
+    // tp 2 only: configuration disabled direct peer access. False for driver-denied or
+    // mapping-failed P2P and always false at tp 1; never derived from !peer_access.
+    bool peer_access_disabled = false;
     // tp 2 with CUDA Graphs: the transport of the captured all-reduces once startup is done.
     // "mailbox" (the pinned-host mailbox passed its startup probe), "mailbox, MTP draft on copies"
     // (a full MTP round hung in its first launch), "copies"
@@ -1830,6 +1834,9 @@ struct LoadSummary {
     // Why the mailbox was dropped or narrowed (the probe "timed out" or "took N ms", or an exchange
     // timed out in a graph's first launch; steps joined by "; then "); empty otherwise.
     std::string tp_mailbox_fallback;
+    // tp 2: a failure warning from actively disabling direct peer access, naming the affected
+    // device(s) and CUDA error; empty otherwise.
+    std::string peer_access_warning;
     // The mailbox's slot bytes while tp_transport names the mailbox: the widest captured all-reduce
     // it carries (hidden x (K+1) x max_concurrency BF16); 0 otherwise.
     std::size_t tp_mailbox_slot_bytes = 0;

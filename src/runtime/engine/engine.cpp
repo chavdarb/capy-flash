@@ -144,7 +144,9 @@ public:
         load.cuda_sync_mode = execution.primary().sync_mode();
         sampling_defaults   = family->sampling_defaults();
 
-        load.peer_access = execution.peer_access;
+        load.peer_access          = execution.peer_access;
+        load.peer_access_disabled = peer_access_result.disabled_by_configuration;
+        load.peer_access_warning  = std::move(peer_access_result.warning);
     }
 
     EngineOptions options;
