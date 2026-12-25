@@ -3,6 +3,8 @@
 // without NINFER_TP_PEER_OVERLAP=force, no PeerLanes are attached and the HostExchange decision is
 // the reference rule below, so their eager path is the HostExchange alone.
 
+#include "models/lanes/tp2_transport.h"
+#include "models/mistral5/program/tp2/eager_transport.h"
 #include "models/qwen3_5/program/tp2/eager_transport.h"
 
 #include <iostream>
@@ -12,6 +14,8 @@
 namespace {
 
 using ninfer::models::qwen3_5::detail::tp2_eager_transport;
+namespace m5_detail = ninfer::models::mistral5::detail;
+namespace lanes     = ninfer::models::lanes;
 
 int check(bool condition, const std::string& message) {
     if (condition) { return 0; }
@@ -92,6 +96,56 @@ int main() {
         const auto t = tp2_eager_transport(true, true, "", "");
         failures += check(t.host_exchange && !t.peer_lanes, "P2P elastic: host exchange only");
     }
+    // 10. Explicit disabled-P2P cases: diagnostics stay subordinate to the effective fact.
+    {
+        const auto t = tp2_eager_transport(false, false, "", "");
+        failures += check(t.host_exchange && !t.peer_lanes && !t.peer_lanes_direct,
+                          "disabled P2P: host exchange only");
+    }
+    {
+        const auto t = tp2_eager_transport(false, false, "1", "");
+        failures += check(t.host_exchange && !t.peer_lanes, "disabled P2P host=1: host exchange");
+    }
+    {
+        const auto t = tp2_eager_transport(false, false, "", "force");
+        failures += check(t.peer_lanes && !t.peer_lanes_direct,
+                          "disabled P2P force: driver-staged lanes only");
+    }
+    {
+        const auto t = tp2_eager_transport(true, false, "1", "");
+        failures += check(t.host_exchange, "P2P host=1: host exchange override");
+    }
+    for (const bool elastic : {false, true}) {
+        for (const std::string_view host : {"", "1"}) {
+            for (const std::string_view overlap : {"", "force"}) {
+                const auto t = tp2_eager_transport(false, elastic, host, overlap);
+                failures += check(!t.peer_lanes_direct,
+                                  "disabled P2P: lanes claimed direct peer copies");
+            }
+        }
+    }
+    // 11. Mistral 5 decision table.
+    {
+        const auto on = m5_detail::tp2_eager_transport(true);
+        failures += check(!on.host_exchange && on.peer_lanes && on.peer_lanes_direct,
+                          "mistral5 P2P: direct peer lanes");
+        const auto off = m5_detail::tp2_eager_transport(false);
+        failures += check(off.host_exchange && !off.peer_lanes && !off.peer_lanes_direct,
+                          "mistral5 no P2P: host exchange only");
+    }
+    static_assert(!m5_detail::tp2_eager_transport(true).host_exchange);
+    static_assert(m5_detail::tp2_eager_transport(true).peer_lanes);
+    static_assert(m5_detail::tp2_eager_transport(true).peer_lanes_direct);
+    static_assert(m5_detail::tp2_eager_transport(false).host_exchange);
+    static_assert(!m5_detail::tp2_eager_transport(false).peer_lanes);
+    static_assert(!m5_detail::tp2_eager_transport(false).peer_lanes_direct);
+    // 12. Shared lane-family helper.
+    {
+        failures += check(lanes::tp2_uses_host_exchange(false), "lanes no P2P: host exchange");
+        failures += check(!lanes::tp2_uses_host_exchange(true), "lanes P2P: direct path");
+    }
+    static_assert(lanes::tp2_uses_host_exchange(false));
+    static_assert(!lanes::tp2_uses_host_exchange(true));
     static_assert(tp2_eager_transport(true, false, "", "").peer_lanes);
     static_assert(!tp2_eager_transport(false, false, "", "").peer_lanes);
     std::cout << (failures != 0 ? "FAIL" : "OK") << " tp2_eager_transport\n";
