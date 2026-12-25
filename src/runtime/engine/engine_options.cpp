@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace ninfer::runtime {
@@ -46,6 +48,18 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.devices.front() != options.device) {
         throw std::invalid_argument(
             "Engine devices must list one id per tensor-parallel rank, starting with device");
+    }
+
+    if (options.tp == 2 && !options.allow_peer_access.has_value()) {
+        const char* env = std::getenv("NINFER_TP_P2P");
+        if (env == nullptr || *env == '\0' || std::string_view(env) == "auto") {
+            options.allow_peer_access = true;
+        } else if (std::string_view(env) == "off") {
+            options.allow_peer_access = false;
+        } else {
+            throw std::invalid_argument("NINFER_TP_P2P must be auto or off, got '" +
+                                        std::string(env) + "'");
+        }
     }
 
     ContextCacheOptions& cache      = options.context_cache;

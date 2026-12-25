@@ -29,4 +29,5 @@
 1 src/ops/softmax_attention/dense/causal_cache/int8/plan.cpp
 6 src/ops/host_moe/host_moe_mailbox.cu
 1 src/ops/host_moe/host_nvfp4.cpp
+1 src/runtime/engine/engine_options.cpp
 1 src/serve/serve_options.cpp
