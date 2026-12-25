@@ -840,8 +840,8 @@ int main() {
         return 77;
     }
 
-    const ExecutionContext ec({0, 1});
-    const bool peer_access = ops::enable_peer_access(ec);
+    ExecutionContext ec({0, 1});
+    const bool peer_access = ops::apply_peer_access(ec, true).active;
     std::cout << "peer access: "
               << (peer_access ? "enabled (direct P2P)"
                               : "unavailable (CUDA stages the device-to-device copies through "

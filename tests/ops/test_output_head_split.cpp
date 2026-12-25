@@ -227,8 +227,9 @@ int main() {
     }
 
     try {
-        const ExecutionContext ec({0, 1});
-        std::cout << "peer access: " << (ops::enable_peer_access(ec) ? "direct" : "host-staged")
+        ExecutionContext ec({0, 1});
+        std::cout << "peer access: "
+                  << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
                   << '\n';
         failures += run_head(ec);
     } catch (const std::exception& error) {
