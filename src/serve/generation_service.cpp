@@ -2,6 +2,7 @@
 #include "serve/prompt_overlap.h"
 #include "serve/turn_anchors.h"
 
+#include "product/engine_options.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/translate.h"
 
@@ -447,6 +448,7 @@ ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     out.max_prompt_vision_tokens   = options.max_prompt_vision_tokens;
     out.use_cuda_graph             = options.use_cuda_graph;
     out.tp_mailbox                 = options.tp_mailbox;
+    ninfer::product::apply_allow_peer_access(out, options.allow_peer_access);
     out.embedding_host             = options.embedding_host;
     out.host_pinned_max_bytes      = options.host_pinned_max_bytes;
     out.lossy_prefill              = options.lossy_prefill;

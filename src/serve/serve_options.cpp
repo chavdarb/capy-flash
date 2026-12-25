@@ -209,7 +209,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--answer-reserve N|--no-answer-reserve] [--default-reasoning-effort E] "
            "[--vision|--no-vision] [--vision-device N] [--max-vision-tokens N] "
            "[--max-prompt-vision-tokens N] [--no-cuda-graph] "
-           "[--no-tp-mailbox] [--embedding-host] [--host-pinned-max-gib G] [--no-prefix-reuse] "
+           "[--no-tp-mailbox] [--no-tp-p2p] [--embedding-host] [--host-pinned-max-gib G] "
+           "[--no-prefix-reuse] "
            "[--q8-a8 32|128] [--attn-pv-f16acc] [--tp-ar-payload fp16|int8] "
            "[--reasoning-close-retry|--no-reasoning-close-retry] "
            "[--reasoning-eos-guard|--no-reasoning-eos-guard] "
@@ -472,6 +473,9 @@ std::string serve_usage_text(const char* argv0) {
            "8) and the host tiers to 0 unless set (--profile 27b: 8 slots, 8192 MiB).\n"
            "  --no-tp-mailbox\n"
            "    Keep the captured --tp 2 all-reduces on cross-device copies.\n"
+           "  --no-tp-p2p\n"
+           "    Disable direct peer access at --tp 2 (automatic driver-gated detection "
+           "otherwise); it takes precedence over NINFER_TP_P2P and is ignored at --tp 1.\n"
            "  --embedding-host\n"
            "    Use a single copy of the token embedding table in pinned host memory that every "
            "GPU reads in place over PCIe, instead of one copy per GPU: frees the table's VRAM "
@@ -735,6 +739,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     bool kv_capacity_explicit      = false;
     bool context_capacity_explicit = false;
     bool device_explicit           = false;
+    bool tp_p2p_disabled           = false;
     bool host_state_explicit       = false;
     bool host_kv_explicit          = false;
     bool detail_steps_explicit     = false;
@@ -1252,6 +1257,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.use_cuda_graph = false;
         } else if (arg == "--no-tp-mailbox") {
             options.tp_mailbox = false;
+        } else if (arg == "--no-tp-p2p") {
+            tp_p2p_disabled = true;
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--host-pinned-max-gib") {
@@ -1367,6 +1374,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     product::resolve_tensor_parallel_devices(options.tp, options.devices, options.device,
                                              device_explicit);
+    if (tp_p2p_disabled && options.tp == 2) { options.allow_peer_access = false; }
     product::validate_vision_options(options.enable_vision, options.vision_device,
                                      options.max_vision_tokens, options.max_prompt_vision_tokens,
                                      options.devices);
