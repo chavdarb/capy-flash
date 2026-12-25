@@ -29,7 +29,7 @@ struct PeerAccessOps {
     int (*set_device)(int);
     int (*synchronize_device)();
     int (*can_access_peer)(int*, int, int);
-    int (*enable_peer_access)(int);
+    int (*enable_peer)(int);
     int (*disable_peer_access)(int);
     int (*clear_last_error)();
     const char* (*error_name)(int);
@@ -229,7 +229,7 @@ inline void peer_rollback_enabled(const int pair[2], int enabled_count, const Pe
             result.warning = std::move(warning);
             return result;
         }
-        const int enable_status = ops.enable_peer_access(pair[1 - rank]);
+        const int enable_status = ops.enable_peer(pair[1 - rank]);
         if (enable_status == statuses.success) { continue; }
         if (enable_status == statuses.already_enabled) {
             peer_clear_after(ops, statuses, enable_status, peer_pair_label(pair[0], pair[1]),

@@ -774,8 +774,8 @@ int main() {
             std::cout << "SKIP: the two-device MoE needs two CUDA devices\n";
             return 77;
         }
-        const ExecutionContext ec({0, 1});
-        (void)ops::enable_peer_access(ec);
+        ExecutionContext ec({0, 1});
+        (void)ops::apply_peer_access(ec, true);
         const int failures = run(ec);
         std::cout << (failures ? "FAIL" : "OK") << " flash_next_tp2_moe\n";
         return failures ? 1 : 0;

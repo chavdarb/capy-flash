@@ -14,7 +14,7 @@
 // the driver grants peer access the copy is a direct device-to-device PCIe transfer; when it does
 // not (GeForce-class boards refuse peer access), CUDA transparently stages the same copy through
 // host memory. Both paths are correct and stream-ordered, so no caller and no test needs a
-// peer-access branch; only bandwidth and latency differ. enable_peer_access() below reports which
+// peer-access branch; only bandwidth and latency differ. apply_peer_access() below reports which
 // one is active.
 //
 // The equivalent cudaMemcpyPeerAsync entry point is deliberately NOT used: it is rejected inside a
@@ -96,16 +96,6 @@ namespace ninfer::ops {
 class PeerMailbox; // see ops/peer_mailbox.h
 class HostExchange;
 class PeerLanes;
-
-// Probes cudaDeviceCanAccessPeer in both directions and enables peer access on both devices only
-// when both directions report support; a device that already had peer access enabled is left
-// alone. Returns true when direct P2P is active for the pair, false when the driver denies it and
-// the collectives below will therefore run over CUDA's host-staged transfer. Never fails on
-// denial: the staged path is a supported transport, not an error.
-//
-// Call once during setup. cudaDeviceEnablePeerAccess is a context-level operation, not
-// stream-ordered and not graph-capturable; it must never appear in a hot path.
-bool enable_peer_access(const ExecutionContext& ec);
 
 // The policy-aware peer-access entry point, called once during Engine startup (or by a test
 // driver) for a tp 2 ExecutionContext. `allow` is the resolved configuration decision:

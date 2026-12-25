@@ -228,48 +228,6 @@ void require_disjoint(const void* first, std::size_t first_bytes, const void* se
 
 } // namespace
 
-bool enable_peer_access(const ExecutionContext& ec) {
-    if (ec.tp != 2 || !ec.dev[0].has_value() || !ec.dev[1].has_value()) { return false; }
-    const int pair[2] = {ec.dev[0]->device, ec.dev[1]->device};
-    if (pair[0] == pair[1]) { return false; }
-
-    int forward = 0;
-    int reverse = 0;
-    CUDA_CHECK(cudaDeviceCanAccessPeer(&forward, pair[0], pair[1]));
-    CUDA_CHECK(cudaDeviceCanAccessPeer(&reverse, pair[1], pair[0]));
-    // Asymmetric support is not a usable transport for a symmetric collective: fall back to the
-    // staged path rather than enabling one direction only.
-    if (forward == 0 || reverse == 0) { return false; }
-
-    const CurrentDeviceGuard guard;
-    for (int rank = 0; rank < 2; ++rank) {
-        CurrentDeviceGuard::set(pair[rank]);
-        const cudaError_t status = cudaDeviceEnablePeerAccess(pair[1 - rank], 0);
-        if (status == cudaErrorPeerAccessAlreadyEnabled) {
-            // Already enabled by an earlier call; clear the sticky runtime error so the next
-            // cudaGetLastError() in an unrelated launcher does not observe it.
-            cudaGetLastError();
-            continue;
-        }
-        // #41: the driver may advertise peer access and still fail to map the peer's memory
-        // (a VM whose GPUs expose a 256 MiB BAR1: cudaErrorMapBufferObjectFailed). Undo the
-        // direction already enabled and use the staged path instead of aborting startup.
-        if (status == cudaErrorMapBufferObjectFailed || status == cudaErrorMemoryAllocation ||
-            status == cudaErrorTooManyPeers) {
-            cudaGetLastError();
-            for (int done = 0; done < rank; ++done) {
-                CurrentDeviceGuard::set(pair[done]);
-                (void)cudaDeviceDisablePeerAccess(pair[1 - done]);
-                cudaGetLastError();
-            }
-            report_mapping_failure(pair, static_cast<int>(status));
-            return false;
-        }
-        CUDA_CHECK(status);
-    }
-    return true;
-}
-
 PeerAccessResult apply_peer_access(ExecutionContext& ec, bool allow) {
     int pair[2] = {-1, -1};
     if (ec.tp == 2 && ec.dev[0].has_value() && ec.dev[1].has_value()) {
@@ -415,7 +373,7 @@ bool xin_kernel_enabled() {
     return on;
 }
 
-// The same rule as enable_peer_access(): P2P only when both directions report support.
+// P2P only when both directions report support.
 bool pair_can_access_peer(int a, int b) {
     int forward = 0, reverse = 0;
     CUDA_CHECK(cudaDeviceCanAccessPeer(&forward, a, b));

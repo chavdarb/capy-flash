@@ -140,10 +140,10 @@ int fake_can_access_peer(int* can_access, int device, int peer) {
     return status;
 }
 
-int fake_enable_peer_access(int peer) {
+int fake_enable_peer(int peer) {
     FakeDriver& f   = fake();
     const int from  = f.current_device;
-    f.calls.push_back("enable_peer_access:" + std::to_string(from) + "->" + std::to_string(peer));
+    f.calls.push_back("enable_peer:" + std::to_string(from) + "->" + std::to_string(peer));
     const int status = from >= 0 && from < 2 ? f.enable_status[from] : kSuccess;
     if (from >= 0 && from < 2 && peer >= 0 && peer < 2 &&
         (status == kSuccess || status == kAlreadyEnabled)) {
@@ -192,7 +192,7 @@ PeerAccessOps make_ops() {
                          fake_set_device,
                          fake_synchronize_device,
                          fake_can_access_peer,
-                         fake_enable_peer_access,
+                         fake_enable_peer,
                          fake_disable_peer_access,
                          fake_clear_last_error,
                          fake_error_name,
@@ -268,7 +268,7 @@ int main() {
         failures += check_fields(result, false, true, false, 0, "disabled clean");
         failures += check(result.warning.empty(), "disabled clean: warning");
         failures += check(!fake().has_call("can_access_peer"), "disabled clean: probe called");
-        failures += check(!fake().has_call("enable_peer_access"), "disabled clean: enable called");
+        failures += check(!fake().has_call("enable_peer"), "disabled clean: enable called");
         failures += check_calls({"get_device",
                                  "set_device:0",
                                  "synchronize:0",
@@ -297,7 +297,7 @@ int main() {
         failures += check(fake().count_call("clear_last_error") == 2,
                           "disabled not_enabled: clear_last_error calls");
         failures += check(!fake().has_call("can_access_peer") &&
-                              !fake().has_call("enable_peer_access"),
+                              !fake().has_call("enable_peer"),
                           "disabled not_enabled: probe or enable called");
         failures += check(fake().sticky_error == kSuccess,
                           "disabled not_enabled: sticky error left set");
@@ -343,7 +343,7 @@ int main() {
                               fake().has_call("disable_peer_access:1->0"),
                           "disabled sync failure: did not continue to both directions");
         failures += check(!fake().has_call("can_access_peer") &&
-                              !fake().has_call("enable_peer_access"),
+                              !fake().has_call("enable_peer"),
                           "disabled sync failure: probe or enable called");
         failures += check(fake().current_device == 0,
                           "disabled sync failure: device not restored");
@@ -411,9 +411,9 @@ int main() {
                                  "can_access_peer:0->1",
                                  "can_access_peer:1->0",
                                  "set_device:0",
-                                 "enable_peer_access:0->1",
+                                 "enable_peer:0->1",
                                  "set_device:1",
-                                 "enable_peer_access:1->0",
+                                 "enable_peer:1->0",
                                  "set_device:0"},
                                 "allowed success");
         failures += check(fake().current_device == 0, "allowed success: device not restored");
@@ -493,7 +493,7 @@ int main() {
         failures += check_warning(result, {"devices 0 and 1", "cudaErrorInjectedFailure",
                                            "injected unexpected failure"},
                                   "probe failure");
-        failures += check(!fake().has_call("enable_peer_access"),
+        failures += check(!fake().has_call("enable_peer"),
                           "probe failure: enable called");
         failures += check(fake().current_device == 0, "probe failure: device not restored");
     }
@@ -507,7 +507,7 @@ int main() {
         failures += check_fields(result, false, false, false, 0, label);
         failures += check(result.warning.empty(), label + ": warning not empty");
         failures += check(fake().count_call("can_access_peer") == 2, label + ": probe calls");
-        failures += check(!fake().has_call("enable_peer_access"), label + ": enable called");
+        failures += check(!fake().has_call("enable_peer"), label + ": enable called");
         failures += check(!fake().enabled[0][1] && !fake().enabled[1][0],
                           label + ": direction enabled");
         failures += check(fake().current_device == 0, label + ": device not restored");
@@ -535,9 +535,9 @@ int main() {
                                  "can_access_peer:0->1",
                                  "can_access_peer:1->0",
                                  "set_device:0",
-                                 "enable_peer_access:0->1",
+                                 "enable_peer:0->1",
                                  "set_device:1",
-                                 "enable_peer_access:1->0",
+                                 "enable_peer:1->0",
                                  "clear_last_error",
                                  "set_device:0",
                                  "disable_peer_access:0->1",
@@ -622,7 +622,7 @@ int main() {
         failures += check_fields(disabled, false, true, false, 0, "sequential disable");
         failures += check(disabled.warning.empty(), "sequential disable: warning not empty");
         failures += check(!fake().has_call("can_access_peer") &&
-                              !fake().has_call("enable_peer_access"),
+                              !fake().has_call("enable_peer"),
                           "sequential disable: probe or enable called");
         failures += check(!fake().enabled[0][1] && !fake().enabled[1][0],
                           "sequential disable: directions still enabled");
