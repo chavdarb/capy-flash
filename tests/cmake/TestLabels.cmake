@@ -22,6 +22,7 @@ set(NINFER_CPU_TESTS
   ninfer_device_sync_invalid_test
   ninfer_disk_kv_cache_test
   ninfer_draft_policy_test
+  ninfer_engine_options_test
   ninfer_expert_cache_policy_test
   ninfer_expert_host_pool_test
   ninfer_gdn_replay_records_test

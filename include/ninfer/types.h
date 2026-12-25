@@ -562,6 +562,10 @@ struct EngineOptions {
     // peer access; false keeps the copies. Both transports produce identical results. Unused at
     // tp 1.
     bool tp_mailbox = true;
+    // Direct peer-to-peer access between the ranks at tp 2. Unset consults NINFER_TP_P2P and then
+    // automatic driver-gated detection; true permits driver-gated P2P (never forces it when the
+    // driver reports it unsupported); false disables direct P2P. Ignored at tp 1.
+    std::optional<bool> allow_peer_access;
     // Keep the text token embedding table in one copy in mapped page-locked host memory that the
     // gather kernels of every rank read in place over PCIe, instead of one copy in each rank's
     // device memory: frees the table's bytes (1.18 GiB for Qwen3.8-27B) on every device for the
