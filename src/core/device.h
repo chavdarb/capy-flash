@@ -59,6 +59,9 @@ struct DeviceContext {
 struct ExecutionContext {
     std::array<std::optional<DeviceContext>, 2> dev;
     int tp = 1;
+    // Effective direct peer access for tp 2, published once by Engine startup or a test driver
+    // through the policy-aware ops entry point. False until set and always false at tp 1.
+    bool peer_access = false;
 
     // device_ids.size() must be 1 or 2 and becomes tp. Every id is validated to exist by
     // DeviceContext's own constructor; when two ids are given they must additionally share the

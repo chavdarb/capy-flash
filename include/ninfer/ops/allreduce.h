@@ -81,6 +81,7 @@
 
 #include "core/device.h" // DeviceContext, ExecutionContext
 #include "core/tensor.h"
+#include "ops/common/peer_access_policy.h" // PeerAccessResult
 
 #include <cuda_runtime.h> // cudaEvent_t
 
@@ -105,6 +106,31 @@ class PeerLanes;
 // Call once during setup. cudaDeviceEnablePeerAccess is a context-level operation, not
 // stream-ordered and not graph-capturable; it must never appear in a hot path.
 bool enable_peer_access(const ExecutionContext& ec);
+
+// The policy-aware peer-access entry point, called once during Engine startup (or by a test
+// driver) for a tp 2 ExecutionContext. `allow` is the resolved configuration decision:
+//   * true:  probe cudaDeviceCanAccessPeer in both directions and enable peer access in both
+//            directions only when both directions report support. A direction already enabled is
+//            tolerated and its sticky error cleared. A mapping, allocation or too-many-peers
+//            failure rolls back the direction already enabled; other enable failures roll back
+//            too. Direct P2P is active only when both directions end enabled.
+//   * false: configured disable. Never probes capability and never enables peer access. Saves the
+//            current device, synchronizes both devices, then disables peer access in both
+//            directions. PeerAccessNotEnabled is success with its sticky error cleared.
+// Every driver failure on either path warns through the returned PeerAccessResult::warning naming
+// the affected device(s) and driver error; it never throws or fails startup, and the previous
+// current device is restored. A sticky-error clear is success when cudaGetLastError returns
+// success or the status just observed by the operation being cleared; only a different return is
+// an unexpected clearing failure.
+//
+// Setup-only and context-level: cudaDeviceEnablePeerAccess/cudaDeviceDisablePeerAccess are not
+// stream-ordered and not graph-capturable; they must never appear in a hot path. Peer access is
+// CUDA-context/process-wide, so one resident Engine per device pair is assumed: active disable
+// runs at every disabled Engine startup, and sequential unload/reload works because a later
+// allowing Engine re-enables.
+//
+// Sets ec.peer_access to the effective result (true only when direct P2P is active).
+[[nodiscard]] PeerAccessResult apply_peer_access(ExecutionContext& ec, bool allow);
 
 // The reusable cross-device ordering events: two per device, created on that device with timing
 // disabled.

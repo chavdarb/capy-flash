@@ -98,6 +98,17 @@ private:
     int previous_ = 0;
 };
 
+// The mapping-failure explanation printed once per failed enable path; the stderr ratchet counts
+// this message once however many callers report it.
+void report_mapping_failure(const int pair[2], int status) {
+    std::fprintf(stderr,
+                 "tensor parallel: peer access between devices %d and %d failed (%s); "
+                 "using the host-staged path (p2p off). Under VFIO, grow the GPUs' BAR1 "
+                 "on the host (see docs/serving.md)\n",
+                 pair[0], pair[1],
+                 cudaGetErrorString(static_cast<cudaError_t>(status)));
+}
+
 // CAPTURED MAILBOX SELECTION. Returns the mailbox attached to `events` when every predicate holds:
 //
 //   * the mailbox serves this ExecutionContext's device pair;
@@ -251,16 +262,48 @@ bool enable_peer_access(const ExecutionContext& ec) {
                 (void)cudaDeviceDisablePeerAccess(pair[1 - done]);
                 cudaGetLastError();
             }
-            std::fprintf(stderr,
-                         "tensor parallel: peer access between devices %d and %d failed (%s); "
-                         "using the host-staged path (p2p off). Under VFIO, grow the GPUs' BAR1 "
-                         "on the host (see docs/serving.md)\n",
-                         pair[0], pair[1], cudaGetErrorString(status));
+            report_mapping_failure(pair, static_cast<int>(status));
             return false;
         }
         CUDA_CHECK(status);
     }
     return true;
+}
+
+PeerAccessResult apply_peer_access(ExecutionContext& ec, bool allow) {
+    int pair[2] = {-1, -1};
+    if (ec.tp == 2 && ec.dev[0].has_value() && ec.dev[1].has_value()) {
+        pair[0] = ec.dev[0]->device;
+        pair[1] = ec.dev[1]->device;
+    }
+    const detail::PeerAccessOps ops{
+        [](int* device) { return static_cast<int>(cudaGetDevice(device)); },
+        [](int device) { return static_cast<int>(cudaSetDevice(device)); },
+        [] { return static_cast<int>(cudaDeviceSynchronize()); },
+        [](int* can_access, int device, int peer) {
+            return static_cast<int>(cudaDeviceCanAccessPeer(can_access, device, peer));
+        },
+        [](int peer) { return static_cast<int>(cudaDeviceEnablePeerAccess(peer, 0)); },
+        [](int peer) { return static_cast<int>(cudaDeviceDisablePeerAccess(peer)); },
+        [] { return static_cast<int>(cudaGetLastError()); },
+        [](int status) { return cudaGetErrorName(static_cast<cudaError_t>(status)); },
+        [](int status) { return cudaGetErrorString(static_cast<cudaError_t>(status)); },
+    };
+    const detail::PeerAccessStatuses statuses{
+        static_cast<int>(cudaSuccess),
+        static_cast<int>(cudaErrorPeerAccessAlreadyEnabled),
+        static_cast<int>(cudaErrorPeerAccessNotEnabled),
+        static_cast<int>(cudaErrorMapBufferObjectFailed),
+        static_cast<int>(cudaErrorMemoryAllocation),
+        static_cast<int>(cudaErrorTooManyPeers),
+    };
+    const PeerAccessResult result =
+        detail::apply_peer_access_policy(ec.tp, pair[0], pair[1], allow, ops, statuses);
+    ec.peer_access = result.active;
+    if (result.mapping_failed) {
+        report_mapping_failure(pair, result.failure_status);
+    }
+    return result;
 }
 
 PeerEvents::PeerEvents(const ExecutionContext& ec) {
