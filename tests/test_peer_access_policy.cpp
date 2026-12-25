@@ -17,6 +17,12 @@ using ninfer::ops::PeerAccessResult;
 using ninfer::ops::detail::PeerAccessOps;
 using ninfer::ops::detail::PeerAccessStatuses;
 using ninfer::ops::detail::apply_peer_access_policy;
+using ninfer::ops::detail::host_exchange_receive_by_kernel;
+
+static_assert(host_exchange_receive_by_kernel(true, false));
+static_assert(!host_exchange_receive_by_kernel(true, true));
+static_assert(!host_exchange_receive_by_kernel(false, false));
+static_assert(!host_exchange_receive_by_kernel(false, true));
 
 constexpr int kSuccess          = 0;
 constexpr int kAlreadyEnabled   = 704;
@@ -258,6 +264,18 @@ int main() {
     const PeerAccessOps ops           = make_ops();
     const PeerAccessStatuses statuses = make_statuses();
     int failures                      = 0;
+
+    // HostExchange receive-leg predicate: the kernel runs only on the effective non-P2P path
+    // with the xin kernel enabled, so a capable pair configured off takes it exactly like a
+    // non-P2P board.
+    failures += check(host_exchange_receive_by_kernel(true, false),
+                      "receive predicate: xin on, no peer access");
+    failures += check(!host_exchange_receive_by_kernel(true, true),
+                      "receive predicate: xin on, peer access");
+    failures += check(!host_exchange_receive_by_kernel(false, false),
+                      "receive predicate: xin off, no peer access");
+    failures += check(!host_exchange_receive_by_kernel(false, true),
+                      "receive predicate: xin off, peer access");
 
     // Disabled tp 2, clean disable: no probe and no enable; save device, synchronize both devices,
     // disable both directions, restore the previous device.

@@ -45,6 +45,13 @@ struct PeerAccessStatuses {
     int too_many_peers;
 };
 
+// The HostExchange host-to-device receive leg is a kernel only on the effective non-P2P path when
+// NINFER_TP_XIN_KERNEL is not 0; with effective direct peer access the copy stays.
+[[nodiscard]] constexpr bool host_exchange_receive_by_kernel(bool xin_kernel_enabled,
+                                                             bool peer_access) noexcept {
+    return xin_kernel_enabled && !peer_access;
+}
+
 inline std::string peer_device_label(int device) {
     return "device " + std::to_string(device);
 }
