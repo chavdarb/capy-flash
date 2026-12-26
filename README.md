@@ -87,7 +87,8 @@ Muse Glimmer 1.5, measured on v0.19.1 with its launcher's flags as the first row
   Inkling 2 Mini code has not been built with MSVC or on Windows.
 - An NVIDIA driver with CUDA 13.1 support (R580 or newer). The release needs no CUDA toolkit; building does (CUDA 13.1).
 - `sm_120` GPUs with 16 GB: RTX 5060 Ti 16 GB, 5070 Ti, 5080 and 5090 are reported to work; a mixed pair runs at the
-  pace of the slower card. Peer-to-peer is not needed.
+  pace of the slower card. Peer-to-peer is not needed; when present, direct P2P can be disabled with `--no-tp-p2p`
+  or `NINFER_TP_P2P=off` (timing-only, token-equivalent; see [`options.md#two-gpus`](docs/serving/options.md#two-gpus)).
 - **NemoChonk Nano:** a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and about 60 GiB of free RAM (54 GiB on one
   GPU, whose launcher keeps smaller RAM caches): its MXFP4 routed experts are one page-locked host allocation of
   46 GiB.
@@ -959,6 +960,10 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
 - Qwen4-35B-A3B: two 16 GB GPUs only, one request at a time in its profile; its experts and projections are
   quantized from the BF16 release (KL divergence 0.095); the routed experts cannot run on the CPU, so it does not
   start on one 16 GB card.
+- With direct peer access enabled, prompt throughput is lower than with `--no-tp-p2p` on Qwen4-35B-A3B
+  (~9-10 %), Inkling 2 Mini (~13 %) and Muse Glimmer 1.5 (~34-35 %); the known finding is detailed in the
+  [P2P-toggle regression summary](docs/reports/p2p-toggle-regression-summary.md) and
+  [maintainer tensor-parallel limits](docs/maintainer/tensor-parallel.md#11-known-limits-and-not-done-items).
 
 ## Tests
 `ctest --test-dir build` runs the unit tests. The Engine integration tests run when their artifacts are set:

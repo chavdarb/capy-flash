@@ -35,15 +35,26 @@ weights, its half of the KV planes and GDN state, its own workspace and a copy o
 control tensor. It decides nothing; it replays at the same indices the physical mutations rank 0
 issues (§6). The Engine and the context cache see one model, and the Program has one logical store.
 
-**Peer access is not assumed.** `initialize_execution` ([`engine.cpp`](../../src/runtime/engine/engine.cpp))
-calls `ops::enable_peer_access`, which enables P2P only when `cudaDeviceCanAccessPeer` holds in both
-directions and otherwise returns false without failing (`LoadSummary::peer_access`). Every
-cross-device transfer is a stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice)` over
-unified virtual addresses: a direct PCIe copy with peer access, staged by the driver through host
-memory without it, as on the GeForce boards the mode was verified on. `cudaMemcpyPeerAsync` is not
-used because stream capture rejects it (`pull_peer` in
-[`allreduce.cu`](../../src/ops/common/allreduce.cu)). Peer access does not change the captured
-transport: the pinned-host mailbox (§4) is used with and without it.
+**Peer access is decided once at Engine startup.** `initialize_execution`
+([`engine.cpp`](../../src/runtime/engine/engine.cpp)) calls `ops::apply_peer_access` with the
+resolved `EngineOptions::allow_peer_access` (automatic driver-gated detection by default,
+`NINFER_TP_P2P=off` or `--no-tp-p2p` disabling it; [Two GPUs](../serving/options.md#two-gpus)),
+backed by the CUDA-free policy in
+[`peer_access_policy.h`](../../src/ops/common/peer_access_policy.h). The effective decision is
+published on `ExecutionContext::peer_access` (true only when direct P2P is active) and
+`LoadSummary::{peer_access,peer_access_disabled,peer_access_warning}`. Every `tp 2` family reads
+that fact instead of probing or enabling P2P. A configured disable never probes capability and
+never enables peer access: it saves the current device, synchronizes both devices, disables peer
+access in both directions, treats `PeerAccessNotEnabled` as success with its sticky error cleared,
+and restores the device; unexpected cleanup failures are non-fatal warnings. Peer access is
+CUDA-context/process-wide, so one resident Engine per device pair is assumed. Every cross-device
+transfer remains a stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice)` over unified
+virtual addresses: a direct PCIe copy with peer access, staged by the driver through host memory
+without it. `cudaMemcpyPeerAsync` is not used because stream capture rejects it (`pull_peer` in
+[`allreduce.cu`](../../src/ops/common/allreduce.cu)). The pinned-host mailbox (§4) is independent
+of P2P and is used with and without it; existing stream-ordered copies, HostExchange and
+pinned-host transports remain, with `--no-tp-mailbox`, `--elastic`, `NINFER_TP_HOST_EXCHANGE`,
+`NINFER_TP_PEER_OVERLAP`, and `NINFER_TP_XIN_KERNEL` subordinate to the effective `peer_access`.
 
 What the mode rejects, and where the first check sits:
 
@@ -384,9 +395,15 @@ with a link-time wrapper around `PeerMailbox::hang_reported()` (no production ho
 
 `Program::tp_transport()` returns a `TpTransportStatus`, which `construct_model` copies into
 `LoadSummary::tp_transport`, `tp_mailbox_probe_ms` and `tp_mailbox_fallback` (reasons joined by
-`"; then "`; [`types.h`](../../include/ninfer/types.h)). `ninfer-serve` logs a `tensor parallel`
-line with `p2p on` or `p2p off (host-staged copies)`, a `captured all-reduces: … | mailbox probe X ms`
-line, and a warning whenever the mailbox was dropped or narrowed
+`"; then "`; [`types.h`](../../include/ninfer/types.h)). At `tp 2` `ninfer-serve` logs a
+`tensor parallel` line with `p2p on`, `p2p off (host-staged copies)` when the driver denies peer
+access or cannot map it, or `p2p off (disabled by configuration; host-staged copies)` when
+configuration disabled it (`startup_log.cpp`); a non-empty `peer_access_warning` is logged at
+warn level as `tensor parallel | <warning>`. A peer-access mapping failure also prints the
+separate stderr diagnostic `tensor parallel: peer access between devices %d and %d failed (%s);
+using the host-staged path (p2p off). Under VFIO, grow the GPUs' BAR1 on the host (see
+docs/serving.md)`. It also logs a `captured all-reduces: … | mailbox probe X ms` line, and a
+warning whenever the mailbox was dropped or narrowed
 ([`operational_log.cpp`](../../src/serve/operational_log.cpp)); the timeout error names the
 transport and the probe time. [`tools/tp2/mailbox_probe.cu`](../../tools/tp2/mailbox_probe.cu) runs
 the same check without the engine or a model (nvcc and the CUDA runtime only; it includes the
@@ -726,8 +743,19 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
 
 ## 11. Known limits and not-done items
 
-- **Two ranks, one verified pair.** Verified only on two RTX 5070 Ti 16 GB without P2P, Linux,
-  CUDA 13.1. P2P-capable pairs and other boards are untested by the maintainers.
+- **Two ranks, one verified pair.** Tuned and normally verified on two RTX 5070 Ti 16 GB without
+  P2P, Linux, CUDA 13.1. The timing-only/token-equivalent P2P-disable contract is verified on
+  2× RTX 5060 Ti 16 GB with P2P both enabled and disabled
+  ([P2P prefill and decode comparison](../reports/p2p-prefill-decode-comparison.md)); the
+  maintainer 2× RTX 5070 Ti pair lacks P2P, and other boards remain unverified.
+- **P2P-enabled prefill regression** (known finding, not fixed). With direct peer access enabled,
+  prompt throughput is lower than with `--no-tp-p2p` for Qwen4-35B-A3B (~9–10 %), Inkling-2-Mini
+  (~13 %) and Muse-Glimmer-1.5 (~34–35 %); Qwen4 also shows a smaller decode difference while the
+  other families' decode is unchanged. The Qwen4 investigation found no `--no-tp-p2p`-induced
+  regression (exact identical outputs across greedy A/B/B/A and `NINFER_TP_P2P=off` runs; the
+  original decode difference was sampling noise). See
+  [P2P-toggle regression summary](../reports/p2p-toggle-regression-summary.md) and
+  [Qwen4 decode investigation](../reports/qwen4-decode-investigation.md).
 - **Memory report.** `ProgramImpl::memory_summary` describes rank 0's device (weights, persistent,
   workspace), and `available_after_startup_bytes` is the bottleneck rank's free memory; rank 1 shows
   only in `LoadSummary::devices` and the per-rank graph observation.
