@@ -323,6 +323,42 @@ tokens. The log records it as an
 `[engine] warning: a tensor-parallel exchange timed out while serving` line. Only when nothing is
 left to step down to, or the graphs cannot be captured again, is it an Engine-wide failure.
 
+By default the Engine uses direct peer access between the two GPUs when the driver reports it
+available in both directions, and otherwise the cross-device copies are staged through host memory
+(automatic driver-gated detection). `--no-tp-p2p` is a disable-only flag accepted by `ninfer`,
+`ninfer-serve`, and `ninfer-perplexity`; it maps to `EngineOptions::allow_peer_access = false` only
+at final `--tp 2`, and at `--tp 1` all P2P configuration is accepted and ignored. There is no `on`
+or `force` form.
+
+`NINFER_TP_P2P` selects the same policy at `tp 2`: unset, empty, or `auto` means automatic
+driver-gated detection, and `off` means disabled. Parsing is strict and case-sensitive; any other
+value fails startup with `NINFER_TP_P2P must be auto or off, got '<value>'`. Precedence is explicit
+`EngineOptions::allow_peer_access` / `--no-tp-p2p` > `NINFER_TP_P2P` > automatic, and an explicit
+setting skips reading and validating the environment variable.
+
+The decision is fixed for the Engine lifetime: changing it requires a restart. Peer access is
+CUDA-context/process-wide, so one resident Engine per device pair is assumed. With configured
+disable the Engine never probes capability and never enables peer access; it saves the current
+device, synchronizes both devices, and disables peer access in both directions, treating
+`PeerAccessNotEnabled` as success with its sticky error cleared. Unexpected driver failures during
+cleanup are non-fatal and logged as a warning when the Engine becomes ready, rendered at warn level
+as `tensor parallel | <warning>`. Driver failures never fail startup.
+
+Disabling peer access changes transport timing only and keeps outputs token-equivalent. The
+contract is verified by the 2× RTX 5060 Ti driver-level runs with P2P both disabled and enabled
+(active-P2P and inactive-P2P arms across all six models, plus the controlled Qwen4 greedy A/B/B/A
+and `NINFER_TP_P2P=off` runs) in [P2P prefill and decode comparison](../reports/p2p-prefill-decode-comparison.md),
+[P2P-toggle regression summary](../reports/p2p-toggle-regression-summary.md), and
+[Qwen4 decode investigation](../reports/qwen4-decode-investigation.md). Those runs also record a
+known P2P-enabled prefill regression for Qwen4-35B-A3B, Inkling-2-Mini, and Muse-Glimmer-1.5, while
+the Qwen4 investigation found no `--no-tp-p2p`-induced regression. The maintainer 2× RTX 5070 Ti
+pair lacks P2P and other boards remain unverified.
+
+The pinned-host mailbox is independent of P2P and stays in use with or without direct peer access.
+`--no-tp-mailbox`, `--elastic`, `NINFER_TP_HOST_EXCHANGE`, `NINFER_TP_PEER_OVERLAP`, and
+`NINFER_TP_XIN_KERNEL` keep their documented semantics, subordinate to the effective `peer_access`
+decision.
+
 At `--tp 2` the Host tiers hold both ranks' halves of a checkpoint: each pinned Host record keeps
 rank 0's half followed by rank 1's, and each GPU copies its own half on its own transfer stream, so
 the RAM cost per token is the same as on one GPU. They are off unless asked for: an omitted
@@ -364,9 +400,8 @@ multi-conversation servers should set `--device-state-slots 12` to `16` when mem
 16 GB boards at 196,608 tokens with Vision, 8 fit with the official NVFP4 artifact: 13.1 GiB peak per
 board on the agentic replay plus an image request). The startup log prints one
 line per rank and a `tensor parallel` capacity line with the Device checkpoint pool and the
-transfer path: `p2p on` when the driver grants direct peer access, `p2p off (host-staged copies)`
-otherwise (GeForce boards). When the driver advertises peer access but cannot map the peer's
-memory, the server prints why and starts with `p2p off` (#41). Under VFIO passthrough this happens
+transfer path: `p2p on` when direct peer access is active, `p2p off (disabled by configuration; host-staged copies)` when configuration disabled it, or `p2p off (host-staged copies)` when the driver denies it or cannot map the peer's memory (GeForce boards). When the driver advertises peer access but cannot map the peer's
+memory, the server prints `tensor parallel: peer access between devices %d and %d failed (%s); using the host-staged path (p2p off). Under VFIO, grow the GPUs' BAR1 on the host (see docs/serving.md)` and starts with `p2p off (host-staged copies)`. Under VFIO passthrough this happens
 with the default 256 MiB BAR1 (`cudaErrorMapBufferObjectFailed`): QEMU exposes the size the host BAR
 has, so grow it on the hypervisor with the VM off (for example
 `echo 14 > /sys/bus/pci/devices/<gpu>/resource1_resize`, 16 GiB, with Above 4G Decoding and Resizable
