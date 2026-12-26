@@ -313,8 +313,11 @@ sizes it from the rank with less free memory. `--no-tp-p2p` disables direct peer
 `--tp 2`; `NINFER_TP_P2P` accepts `auto` or `off` (strict and case-sensitive), and precedence is
 explicit `--no-tp-p2p`/`EngineOptions::allow_peer_access` > `NINFER_TP_P2P` > automatic
 driver-gated detection. At `--tp 1` the flag is accepted and ignored, and the choice is fixed for
-the Engine lifetime (restart to change). Disabling changes transport timing only and keeps outputs
-token-equivalent; the full contract and evidence are in [Two GPUs](serving/options.md#two-gpus).
+the Engine lifetime (restart to change). The disable path uses identical arithmetic for a fixed expert residency,
+intended to be timing-only with token-equivalent outputs (conditional on
+unchanged expert residency on the expert-offload models), while exact token/logit equivalence
+between direct-P2P-enabled and `--no-tp-p2p` remains unverified; the full contract and evidence are
+in [Two GPUs](serving/options.md#two-gpus).
 In CUDA Graph decode, a single request's all-reduces instead exchange through a small pinned host mailbox,
 one kernel per GPU, with identical results, with or without peer access; `--no-tp-mailbox`
 keeps them on the cross-device copies. [`tools/tp2/mailbox_probe.cu`](../tools/README.md#standalone-tp2-mailbox-probe)

@@ -88,7 +88,9 @@ Muse Glimmer 1.5, measured on v0.19.1 with its launcher's flags as the first row
 - An NVIDIA driver with CUDA 13.1 support (R580 or newer). The release needs no CUDA toolkit; building does (CUDA 13.1).
 - `sm_120` GPUs with 16 GB: RTX 5060 Ti 16 GB, 5070 Ti, 5080 and 5090 are reported to work; a mixed pair runs at the
   pace of the slower card. Peer-to-peer is not needed; when present, direct P2P can be disabled with `--no-tp-p2p`
-  or `NINFER_TP_P2P=off` (timing-only, token-equivalent; see [`options.md#two-gpus`](docs/serving/options.md#two-gpus)).
+  or `NINFER_TP_P2P=off` (same arithmetic for a fixed expert residency, intended timing-only with
+  token-equivalent outputs; exact direct-P2P-on/off equivalence remains unverified; see
+  [`options.md#two-gpus`](docs/serving/options.md#two-gpus)).
 - **NemoChonk Nano:** a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and about 60 GiB of free RAM (54 GiB on one
   GPU, whose launcher keeps smaller RAM caches): its MXFP4 routed experts are one page-locked host allocation of
   46 GiB.

@@ -255,8 +255,10 @@ On Qwen3.8-Flash-Next:
 
 - Tensor parallel over PCIe on two GPUs **without peer-to-peer** (pinned-host mailbox, FP32 partial sums); with P2P
   (for example two boards behind a PCIe switch) the prefill exchanges take the direct copy automatically (v0.6).
-  Direct P2P can be disabled with `--no-tp-p2p` or `NINFER_TP_P2P=off` when present; disabling changes transport
-  timing only and keeps outputs token-equivalent ([Two GPUs](options.md#two-gpus)).
+  Direct P2P can be disabled with `--no-tp-p2p` or `NINFER_TP_P2P=off` when present; the disable path uses
+  identical arithmetic for a fixed expert residency, intended timing-only with token-equivalent
+  outputs, conditional on unchanged expert residency for the expert-offload models, with unverified
+  exact direct-P2P-on/off equivalence ([Two GPUs](options.md#two-gpus)).
 - A cache of routed experts in VRAM, partitioned by expert id between the two GPUs; missing experts are computed on
   the CPU (NVFP4 kernels in AVX-512 VNNI or AVX2, chosen at startup and identical bit for bit, with the GPU's W4A4
   activation quantization), inside the captured CUDA graph.
