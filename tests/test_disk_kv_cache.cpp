@@ -43,8 +43,19 @@ constexpr std::size_t kMiB = 1ULL << 20U;
 std::uint64_t directory_bytes(const fs::path& dir) {
     std::uint64_t bytes = 0;
     std::error_code error;
-    for (const auto& item : fs::recursive_directory_iterator(dir, error)) {
-        if (item.is_regular_file()) { bytes += item.file_size(); }
+    fs::recursive_directory_iterator item(dir, error);
+    const fs::recursive_directory_iterator end;
+    while (item != end) {
+        // The cache writer renames and removes temp files concurrently; an entry that vanishes
+        // between iteration and stat is skipped instead of throwing filesystem_error.
+        std::error_code entry_error;
+        if (item->is_regular_file(entry_error)) {
+            const std::uint64_t size = item->file_size(entry_error);
+            if (!entry_error) { bytes += size; }
+        }
+        error.clear();
+        item.increment(error);
+        if (error) { break; }
     }
     return bytes;
 }
