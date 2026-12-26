@@ -39,7 +39,9 @@ std::string usage_text() {
            "bf16|int8|nvfp4.\n"
            "--embedding-host reads the token embedding table in place from pinned host memory.\n"
            "--no-tp-p2p disables direct peer access at --tp 2 (automatic driver-gated detection "
-           "otherwise); it takes precedence over NINFER_TP_P2P and is ignored at --tp 1.\n"
+           "otherwise); it takes precedence over NINFER_TP_P2P (auto or off), is ignored at "
+           "--tp 1, and is fixed for the Engine lifetime (restart to change); "
+           "disabling changes transport timing only.\n"
            "--prefill-chunk N tokens per prefill step (multiple of 128, default 1024); a wider\n"
            "chunk reads each offloaded expert once for more tokens.\n";
 }
