@@ -212,6 +212,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--max-prompt-vision-tokens N` | merged Vision tokens of all media in the prompt, at least `--max-vision-tokens` | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus). Without it the mailbox is probed once at startup and dropped by itself when the probe times out or exceeds 50 ms (`NINFER_TP_MAILBOX_PROBE=off` skips the probe, `=fail` forces the fallback); an exchange that hangs in a decode graph's first launch moves the MTP draft phase, then everything, to the copies (`NINFER_TP_MAILBOX_FAULT=draft\|any` simulates the hang); with `--spec mtp --lm-head-draft` the optimized proposal head is split by vocabulary across the two GPUs | mailbox on, probed at startup |
+| `--no-tp-p2p` | disable direct peer access at `--tp 2` (automatic driver-gated detection otherwise); takes precedence over `NINFER_TP_P2P` (`auto` or `off`); ignored at `--tp 1`; see [Two GPUs](serving/options.md#two-gpus) | auto (P2P detected by driver) |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU; frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B), identical results ([serving guide](serving/options.md#two-gpus)) | off |
 | `--chat-template FILE` | use a local Jinja template | artifact template |
 | `--no-thinking` | disable thinking | template default |
@@ -308,9 +309,13 @@ Rank 0 runs on `A` and owns scheduling and sampling; `--device`, when given, mus
 Attention heads, Gated DeltaNet heads, the MLP intermediate width and the output-head vocabulary
 are halved per rank, and every layer ends in two cross-device all-reduces. Each rank holds half of
 the KV cache and recurrent state, and both reserve the same runtime layout; `--kv-capacity auto`
-sizes it from the rank with less free memory. Direct peer access is used when the driver grants it;
-otherwise the transfers are staged through host memory, which is slower but equivalent. In CUDA
-Graph decode, a single request's all-reduces instead exchange through a small pinned host mailbox,
+sizes it from the rank with less free memory. `--no-tp-p2p` disables direct peer access at
+`--tp 2`; `NINFER_TP_P2P` accepts `auto` or `off` (strict and case-sensitive), and precedence is
+explicit `--no-tp-p2p`/`EngineOptions::allow_peer_access` > `NINFER_TP_P2P` > automatic
+driver-gated detection. At `--tp 1` the flag is accepted and ignored, and the choice is fixed for
+the Engine lifetime (restart to change). Disabling changes transport timing only and keeps outputs
+token-equivalent; the full contract and evidence are in [Two GPUs](serving/options.md#two-gpus).
+In CUDA Graph decode, a single request's all-reduces instead exchange through a small pinned host mailbox,
 one kernel per GPU, with identical results, with or without peer access; `--no-tp-mailbox`
 keeps them on the cross-device copies. [`tools/tp2/mailbox_probe.cu`](../tools/README.md#standalone-tp2-mailbox-probe)
 checks the mailbox on a machine without loading a model.

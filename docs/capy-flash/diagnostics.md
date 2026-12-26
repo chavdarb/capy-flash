@@ -194,7 +194,7 @@ The defaults are right; these are for A/B runs and tests:
 |---|---|---|---|---|
 | `NINFER_TP_MAILBOX_PROBE` | `off`, `fail` | Skip the startup mailbox probe, or force the fallback to copies. | diagnostic | timing |
 | `NINFER_TP_MAILBOX_FAULT` | `draft`, `any` | Simulates a mailbox hang to test the degradation path. | diagnostic (test) | timing |
-| `NINFER_TP_P2P` | `auto` (default) or unset/empty, `off` | Engine-level direct P2P policy for all models and entry points: `auto`, unset or empty keeps automatic driver-gated detection; `off` disables direct P2P. Parsing is strict and case-sensitive, and any other value stops startup naming the variable and the accepted values. An explicit `EngineOptions::allow_peer_access` or `--no-tp-p2p` takes precedence and skips the variable. Ignored at tp 1. | production | timing/transport selection (existing paths) |
+| `NINFER_TP_P2P` | `auto` (default) or unset/empty, `off` | Engine-level direct P2P policy for all models and entry points: `auto`, unset or empty keeps automatic driver-gated detection; `off` disables direct P2P. Parsing is strict and case-sensitive, and any other value stops startup naming the variable and the accepted values. An explicit `EngineOptions::allow_peer_access` or `--no-tp-p2p` takes precedence and skips the variable. Ignored at tp 1. The choice is fixed for the Engine lifetime (restart to change); disabling is timing-only with token-equivalent outputs. Full contract: [Two GPUs](../serving/options.md#two-gpus). | production | timing/transport selection (existing paths) |
 
 For `--spec dflash2` only (the Qwen3.8-27B DFlash2 drafter; the `--profile` configurations draft with MTP):
 

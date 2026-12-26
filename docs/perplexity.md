@@ -71,7 +71,10 @@ copy on each GPU, with identical scores ([serving guide](serving/options.md#two-
 Without the flag, the Engine automatically uses driver-gated P2P when both GPUs support it. The
 flag takes precedence over `NINFER_TP_P2P`, which accepts the strict case-sensitive values `auto`
 or `off` and stops startup on any other value. At `--tp 1` the flag is accepted and ignored. The
-choice is fixed for the Engine's lifetime.
+choice is fixed for the Engine's lifetime (restart to change). Disabling is timing-only with
+token-equivalent outputs, verified by the 2× RTX 5060 Ti driver-level runs across all six models
+plus the controlled Qwen4 greedy A/B/B/A and `NINFER_TP_P2P=off` runs; the full contract is in the
+[serving guide](serving/options.md#two-gpus).
 
 As for every `--tp 2` run, the Main KV types are `bf16` and `int8` only, so the default `fp8` is
 rejected at startup. The split projections sum their halves in a different order and round each
