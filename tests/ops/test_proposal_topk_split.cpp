@@ -404,7 +404,8 @@ int main() {
     int failures = 0;
     try {
         ExecutionContext ec({0, 1});
-        std::cout << "peer access: " << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
+        std::cout << "peer access: "
+                  << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
                   << '\n';
         ops::PeerMailbox mailbox(ec, 48 * ops::kTopKSplitCandidateRows * 2);
         failures += run_planted(ec, mailbox);

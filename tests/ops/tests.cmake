@@ -89,7 +89,7 @@ ninfer_add_op_test(ninfer_decode_policy_routes_test
   NEEDS_SOURCE_DIR)
 
 # The peer-access policy entry point against the real CUDA runtime; skips with fewer than two
-# devices or without peer-access capability.
+# devices, without peer-access capability, or on a clean initial peer mapping failure.
 ninfer_add_op_test(ninfer_peer_access_policy_cuda_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_access_policy_cuda.cpp"
   LIBRARIES ninfer_ops)

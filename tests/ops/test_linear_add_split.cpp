@@ -393,7 +393,8 @@ int main() {
 
     try {
         ExecutionContext ec({0, 1});
-        std::cout << "peer access: " << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
+        std::cout << "peer access: "
+                  << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
                   << '\n';
         const ops::PeerEvents events(ec);
         failures += verify_split_rejections(ec, events);

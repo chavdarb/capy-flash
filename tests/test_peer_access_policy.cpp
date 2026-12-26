@@ -330,7 +330,8 @@ int main() {
         fake().clear_override = kSuccess;
         const PeerAccessResult result =
             apply_peer_access_policy(2, 0, 1, false, ops, statuses);
-        failures += check_fields(result, false, true, false, 0, "disabled not_enabled clear success");
+        failures += check_fields(result, false, true, false, 0,
+                                 "disabled not_enabled clear success");
         failures += check(result.warning.empty(),
                           "disabled not_enabled clear success: warning not empty");
         failures += check(fake().count_call("clear_last_error") == 2,
@@ -531,6 +532,44 @@ int main() {
         failures += check(fake().current_device == 0, label + ": device not restored");
     }
 
+    // A failure selecting the first device has no direction to roll back.
+    {
+        reset_fake(2);
+        fake().set_device_status[0] = kUnexpected;
+        const auto result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        const std::string label = "first set_device failure";
+        failures += check_fields(result, false, false, false, 0, label);
+        failures += check_warning(result, {"device 0", "cudaErrorInjectedFailure"}, label);
+        failures += check(!fake().has_call("enable_peer") &&
+                              !fake().has_call("disable_peer_access"),
+                          label + ": unexpected peer access change");
+        failures += check(fake().sticky_error == kSuccess, label + ": sticky error left set");
+        failures += check(fake().current_device == 2, label + ": device not restored");
+    }
+
+    // If selecting the second device fails, undo 0 -> 1 before restoring the original device.
+    for (const bool rollback_fails : {false, true}) {
+        reset_fake(2);
+        fake().set_device_status[1] = kUnexpected;
+        if (rollback_fails) { fake().disable_status[0] = kMemoryAllocation; }
+        const auto result = apply_peer_access_policy(2, 0, 1, true, ops, statuses);
+        const std::string label = rollback_fails ? "second set_device and rollback failure"
+                                                 : "second set_device failure";
+        failures += check_fields(result, false, false, false, 0, label);
+        failures += check_warning(result, {"device 1", "cudaErrorInjectedFailure"}, label);
+        if (rollback_fails) {
+            failures += check_warning(result, {"rollback", "device 0", "cudaErrorMemoryAllocation"},
+                                      label);
+        }
+        failures += check(fake().count_call("enable_peer") == 1, label + ": enable count");
+        failures += check(fake().count_call("disable_peer_access:0->1") == 1,
+                          label + ": expected one rollback");
+        failures += check(fake().enabled[0][1] == rollback_fails && !fake().enabled[1][0],
+                          label + ": unexpected peer state");
+        failures += check(fake().sticky_error == kSuccess, label + ": sticky error left set");
+        failures += check(fake().current_device == 2, label + ": device not restored");
+    }
+
     // Allowed tp 2, each mapping-failure class rolls back the already-enabled direction and
     // reports mapping_failed with the failing status.
     for (const int failure : {kMapFailed, kMemoryAllocation, kTooManyPeers}) {
@@ -546,7 +585,8 @@ int main() {
         }
         failures += check(!threw, label + ": threw");
         failures += check_fields(result, false, false, true, failure, label);
-        failures += check(result.warning.empty(), label + ": unexpected warning: " + result.warning);
+        failures += check(result.warning.empty(),
+                          label + ": unexpected warning: " + result.warning);
         failures += check(!fake().enabled[0][1] && !fake().enabled[1][0],
                           label + ": enabled direction not rolled back");
         failures += check_calls({"get_device",

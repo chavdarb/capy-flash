@@ -483,7 +483,8 @@ int main() {
 
     try {
         ExecutionContext ec({0, 1});
-        std::cout << "peer access: " << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
+        std::cout << "peer access: "
+                  << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
                   << '\n';
         failures += verify_split_rejections(ec);
         // T reaches the A16 decode (1), sliced-K MMA (2..32) and MMA routes, the A8 crossover (17)

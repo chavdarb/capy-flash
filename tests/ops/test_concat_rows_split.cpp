@@ -248,7 +248,8 @@ int main() {
     int failures = 0;
     try {
         ExecutionContext ec({0, 1});
-        std::cout << "peer access: " << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
+        std::cout << "peer access: "
+                  << (ops::apply_peer_access(ec, true).active ? "direct" : "host-staged")
                   << '\n';
         ops::PeerEvents events(ec);
         failures += run_all(ec, events, "uva copy");

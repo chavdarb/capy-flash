@@ -1834,8 +1834,9 @@ struct LoadSummary {
     // Why the mailbox was dropped or narrowed (the probe "timed out" or "took N ms", or an exchange
     // timed out in a graph's first launch; steps joined by "; then "); empty otherwise.
     std::string tp_mailbox_fallback;
-    // tp 2: a failure warning from actively disabling direct peer access, naming the affected
-    // device(s) and CUDA error; empty otherwise.
+    // tp 2: accumulated warnings from applying the peer-access policy at startup. Mapping,
+    // allocation and too-many-peers errors during enablement have a separate stderr diagnostic.
+    // Any accompanying cleanup failures still appear here. Empty when no warning was produced.
     std::string peer_access_warning;
     // The mailbox's slot bytes while tp_transport names the mailbox: the widest captured all-reduce
     // it carries (hidden x (K+1) x max_concurrency BF16); 0 otherwise.

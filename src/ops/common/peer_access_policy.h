@@ -232,6 +232,7 @@ inline void peer_rollback_enabled(const int pair[2], int enabled_count, const Pe
                                              peer_error_text(ops, set_status));
             peer_clear_after(ops, statuses, set_status, peer_device_label(pair[rank]),
                              mode.c_str(), warning);
+            peer_rollback_enabled(pair, rank, ops, statuses, mode, warning);
             peer_restore_device(previous, saved, ops, statuses, mode, warning);
             result.warning = std::move(warning);
             return result;

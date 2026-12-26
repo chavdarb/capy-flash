@@ -1,7 +1,7 @@
 // The policy-aware peer-access entry point against the real CUDA runtime and driver.
 //
-// Runs only on a pair of devices that reports capability in both directions; every other
-// environment prints SKIP and exits 77. The sequence allow=true -> allow=false -> allow=true
+// Skip (77) if bidirectional capability is unavailable or initial peer mapping fails cleanly.
+// Once enabled, the full sequence allow=true -> allow=false -> allow=true must succeed. It
 // checks the effective fact on the ExecutionContext and leaves no sticky CUDA error behind.
 
 #include "core/device.h"
@@ -49,11 +49,18 @@ int main() {
     try {
         ExecutionContext ec({0, 1});
         const ops::PeerAccessResult allowed = ops::apply_peer_access(ec, true);
-        failures += check(allowed.active, "allow=true: active");
-        failures += check(ec.peer_access, "allow=true: ec.peer_access");
+        failures += check(ec.peer_access == allowed.active, "allow=true: ec.peer_access");
         failures += check(!allowed.disabled_by_configuration,
                           "allow=true: disabled_by_configuration");
         failures += check(cudaGetLastError() == cudaSuccess, "allow=true: sticky error");
+        if (!allowed.active && allowed.mapping_failed) {
+            failures += check(allowed.warning.empty(), "mapping failure: " + allowed.warning);
+            if (failures != 0) { return 1; }
+            std::cout << "SKIP: peer access mapping unavailable\n";
+            return 77;
+        }
+        failures += check(allowed.active, "allow=true: active");
+        failures += check(!allowed.mapping_failed, "allow=true: mapping_failed");
 
         const ops::PeerAccessResult disabled = ops::apply_peer_access(ec, false);
         failures += check(!disabled.active, "allow=false: active");

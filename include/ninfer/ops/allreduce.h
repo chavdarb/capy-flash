@@ -101,17 +101,18 @@ class PeerLanes;
 // driver) for a tp 2 ExecutionContext. `allow` is the resolved configuration decision:
 //   * true:  probe cudaDeviceCanAccessPeer in both directions and enable peer access in both
 //            directions only when both directions report support. A direction already enabled is
-//            tolerated and its sticky error cleared. A mapping, allocation or too-many-peers
-//            failure rolls back the direction already enabled; other enable failures roll back
-//            too. Direct P2P is active only when both directions end enabled.
+//            tolerated and its sticky error cleared. If selecting or enabling the second device
+//            fails, rollback of the first direction is best-effort. Direct P2P is active only
+//            when both directions end enabled.
 //   * false: configured disable. Never probes capability and never enables peer access. Saves the
 //            current device, synchronizes both devices, then disables peer access in both
 //            directions. PeerAccessNotEnabled is success with its sticky error cleared.
-// Every driver failure on either path warns through the returned PeerAccessResult::warning naming
-// the affected device(s) and driver error; it never throws or fails startup, and the previous
-// current device is restored. A sticky-error clear is success when cudaGetLastError returns
-// success or the status just observed by the operation being cleared; only a different return is
-// an unexpected clearing failure.
+// Mapping, allocation and too-many-peers errors during enablement set mapping_failed and
+// failure_status and produce a diagnostic on stderr. Other driver failures on either path
+// accumulate in PeerAccessResult::warning, including failures during rollback, sticky-error
+// clearing or device restoration. Driver failures are non-fatal. Restoring the previous device
+// is best-effort. A sticky-error clear succeeds when cudaGetLastError returns success or the
+// status just observed by the operation being cleared.
 //
 // Setup-only and context-level: cudaDeviceEnablePeerAccess/cudaDeviceDisablePeerAccess are not
 // stream-ordered and not graph-capturable; they must never appear in a hot path. Peer access is

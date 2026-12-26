@@ -269,6 +269,7 @@ int session(const Options& options) {
     std::vector<int> devices;
     for (int device = 0; device < options.tp; ++device) { devices.push_back(device); }
     ExecutionContext execution(devices);
+    if (options.tp == 2) { (void)ops::apply_peer_access(execution, true); }
     const auto check_same = [](const Prefilled& a, const Prefilled& b, const std::string& what) {
         if (a.snapshot != b.snapshot || a.first != b.first) { fail(what + ": state differs"); }
     };
