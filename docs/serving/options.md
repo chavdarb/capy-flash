@@ -344,20 +344,30 @@ device, synchronizes both devices, and disables peer access in both directions, 
 cleanup are non-fatal and logged as a warning when the Engine becomes ready, rendered at warn level
 as `tensor parallel | <warning>`. Driver failures never fail startup.
 
-Disabling peer access changes transport timing only and keeps outputs token-equivalent. The
-contract is verified by the 2× RTX 5060 Ti driver-level runs with P2P both disabled and enabled
-(active-P2P and inactive-P2P arms across all six models, plus the controlled Qwen4 greedy A/B/B/A
-and `NINFER_TP_P2P=off` runs) in [P2P prefill and decode comparison](../reports/p2p-prefill-decode-comparison.md),
+The disable path and the automatic path use identical arithmetic for a fixed expert residency, so
+disabling peer access is intended to be timing-only with token-equivalent outputs. The 2× RTX 5060 Ti
+driver-level runs in [P2P prefill and decode comparison](../reports/p2p-prefill-decode-comparison.md),
 [P2P-toggle regression summary](../reports/p2p-toggle-regression-summary.md), and
-[Qwen4 decode investigation](../reports/qwen4-decode-investigation.md). Those runs also record a
-known P2P-enabled prefill regression for Qwen4-35B-A3B, Inkling-2-Mini, and Muse-Glimmer-1.5, while
-the Qwen4 investigation found no `--no-tp-p2p`-induced regression. The maintainer 2× RTX 5070 Ti
-pair lacks P2P and other boards remain unverified.
+[Qwen4 decode investigation](../reports/qwen4-decode-investigation.md) exercised the active-P2P and
+inactive-P2P arms across the six models, the controlled Qwen4 greedy runs, and the
+`NINFER_TP_P2P=off` arm; the host-staged runs matched the perplexity and golden output. On the
+expert-offload models Qwen3.8-Flash-Next and NemoChonk Nano, timing changes can alter expert
+residency and therefore tokens, so token-equivalence is conditional on unchanged expert residency:
+freeze it with `NINFER_QWEN4_VALIDATION=1` and `NINFER_QWEN4_EXPERT_FREEZE=1` for exact A/B
+comparisons ([timing and numerics](../capy-flash/diagnostics.md)). The report records exact token/logit equivalence
+between direct-P2P-enabled and `--no-tp-p2p` runs as unverified remaining work (the P2P-toggle
+regression summary lists it), and notes that the controlled Qwen4 runs ran on a host where direct
+peer access never activated. Those runs also record a known P2P-enabled prefill regression for
+Qwen4-35B-A3B, Inkling-2-Mini, and Muse-Glimmer-1.5, while the Qwen4 investigation found no
+`--no-tp-p2p`-induced regression. The maintainer 2× RTX 5070 Ti pair lacks P2P and other boards
+remain unverified.
 
 The pinned-host mailbox is independent of P2P and stays in use with or without direct peer access.
-`--no-tp-mailbox`, `--elastic`, `NINFER_TP_HOST_EXCHANGE`, `NINFER_TP_PEER_OVERLAP`, and
-`NINFER_TP_XIN_KERNEL` keep their documented semantics, subordinate to the effective `peer_access`
-decision.
+The diagnostic switches read the effective `peer_access` fact but keep their documented override
+semantics: `--elastic` and `NINFER_TP_HOST_EXCHANGE=1` force the pinned-host `HostExchange` even
+when peer access is active; `NINFER_TP_PEER_OVERLAP=force` attaches the peer lanes without P2P
+(driver-staged); `NINFER_TP_XIN_KERNEL` is gated by `peer_access`, so a pair with peer access keeps
+the copy; and `--no-tp-mailbox` keeps captured all-reduces on cross-device copies.
 
 At `--tp 2` the Host tiers hold both ranks' halves of a checkpoint: each pinned Host record keeps
 rank 0's half followed by rank 1's, and each GPU copies its own half on its own transfer stream, so

@@ -47,14 +47,17 @@ that fact instead of probing or enabling P2P. A configured disable never probes 
 never enables peer access: it saves the current device, synchronizes both devices, disables peer
 access in both directions, treats `PeerAccessNotEnabled` as success with its sticky error cleared,
 and restores the device; unexpected cleanup failures are non-fatal warnings. Peer access is
-CUDA-context/process-wide, so one resident Engine per device pair is assumed. Every cross-device
-transfer remains a stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice)` over unified
-virtual addresses: a direct PCIe copy with peer access, staged by the driver through host memory
-without it. `cudaMemcpyPeerAsync` is not used because stream capture rejects it (`pull_peer` in
-[`allreduce.cu`](../../src/ops/common/allreduce.cu)). The pinned-host mailbox (§4) is independent
-of P2P and is used with and without it; existing stream-ordered copies, HostExchange and
-pinned-host transports remain, with `--no-tp-mailbox`, `--elastic`, `NINFER_TP_HOST_EXCHANGE`,
-`NINFER_TP_PEER_OVERLAP`, and `NINFER_TP_XIN_KERNEL` subordinate to the effective `peer_access`.
+CUDA-context/process-wide, so one resident Engine per device pair is assumed. Device-to-device copies are stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice)` over
+unified virtual addresses: a direct PCIe copy with peer access, staged by the driver through host
+memory without it. `cudaMemcpyPeerAsync` is not used because stream capture rejects it (`pull_peer`
+in [`allreduce.cu`](../../src/ops/common/allreduce.cu)). `HostExchange` moves eager exchanges
+through pinned host buffers with `cudaMemcpyDeviceToHost`/`cudaMemcpyHostToDevice`, and captured
+graphs use the pinned-host mailbox (§4), which is independent of P2P and is used with and without
+it. The diagnostic switches read the effective `peer_access` fact but keep their documented
+override semantics: `--elastic` and `NINFER_TP_HOST_EXCHANGE=1` force the pinned-host
+`HostExchange` even with active peer access; `NINFER_TP_PEER_OVERLAP=force` attaches the peer lanes
+without P2P; `NINFER_TP_XIN_KERNEL` is gated by `peer_access`; and `--no-tp-mailbox` keeps captured
+all-reduces on cross-device copies.
 
 What the mode rejects, and where the first check sits:
 
@@ -744,16 +747,22 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
 ## 11. Known limits and not-done items
 
 - **Two ranks, one verified pair.** Tuned and normally verified on two RTX 5070 Ti 16 GB without
-  P2P, Linux, CUDA 13.1. The timing-only/token-equivalent P2P-disable contract is verified on
-  2× RTX 5060 Ti 16 GB with P2P both enabled and disabled
-  ([P2P prefill and decode comparison](../reports/p2p-prefill-decode-comparison.md)); the
+  P2P, Linux, CUDA 13.1. The disable path and the automatic path use identical arithmetic for a fixed expert residency,
+  so disabling is intended to be timing-only with token-equivalent outputs. The 2× RTX 5060 Ti 16 GB
+  runs exercised the active-P2P and inactive-P2P arms, the host-staged controlled Qwen4 runs (on a
+  host where direct peer access never activated), and `NINFER_TP_P2P=off`, with host-staged runs
+  matching the perplexity and golden output
+  ([P2P prefill and decode comparison](../reports/p2p-prefill-decode-comparison.md)). On the
+  expert-offload models token-equivalence is conditional on unchanged expert residency, with the
+  `NINFER_QWEN4_VALIDATION=1`/`NINFER_QWEN4_EXPERT_FREEZE=1` recipe. The exact token/logit equivalence
+  between direct-P2P-enabled and `--no-tp-p2p` runs remains unverified remaining work. The
   maintainer 2× RTX 5070 Ti pair lacks P2P, and other boards remain unverified.
 - **P2P-enabled prefill regression** (known finding, not fixed). With direct peer access enabled,
   prompt throughput is lower than with `--no-tp-p2p` for Qwen4-35B-A3B (~9–10 %), Inkling-2-Mini
   (~13 %) and Muse-Glimmer-1.5 (~34–35 %); Qwen4 also shows a smaller decode difference while the
   other families' decode is unchanged. The Qwen4 investigation found no `--no-tp-p2p`-induced
-  regression (exact identical outputs across greedy A/B/B/A and `NINFER_TP_P2P=off` runs; the
-  original decode difference was sampling noise). See
+  regression (identical outputs across the host-staged greedy repeats and the `NINFER_TP_P2P=off`
+  run; the original decode difference was sampling noise). See
   [P2P-toggle regression summary](../reports/p2p-toggle-regression-summary.md) and
   [Qwen4 decode investigation](../reports/qwen4-decode-investigation.md).
 - **Memory report.** `ProgramImpl::memory_summary` describes rank 0's device (weights, persistent,
