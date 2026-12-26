@@ -25,7 +25,7 @@ std::uint64_t splitmix(std::uint64_t& state) {
 [[noreturn]] void usage(const char* argv0) {
     std::cerr << "usage: " << argv0
               << " ARTIFACT --prompt-tokens N [--seed S] [--max-new N] [--max-context N]"
-                 " [--kv-dtype bf16|int8] [--prefill-chunk N] [--embedding-host]\n";
+                 " [--kv-dtype bf16|int8] [--prefill-chunk N] [--embedding-host] [--no-tp-p2p]\n";
     std::exit(2);
 }
 
@@ -58,6 +58,8 @@ int main(int argc, char** argv) {
             options.prefill_chunk = static_cast<std::uint32_t>(std::stoul(value()));
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
+        } else if (arg == "--no-tp-p2p") {
+            // P2P is a tp 2 policy: tp 1 accepts and ignores all P2P configuration.
         } else if (arg == "--kv-dtype") {
             const std::string dtype = value();
             if (dtype == "bf16") {

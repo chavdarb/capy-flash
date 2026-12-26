@@ -18,7 +18,9 @@ at `--tp 1`, and they must equal the ones of the recorded reference.
 
   Common set: `--seed 7 --max-new 128`. `diff -r` between two recorded directories is the gate.
   `GOLDEN_FLAGS` is appended to every case (the tp 2 gate passes `--embedding-host` this way, see
-  `GATE_EXTRA_FLAGS` in `tools/tp2/gate.sh`).
+  `GATE_EXTRA_FLAGS` in `tools/tp2/gate.sh`). The runner also accepts `--no-tp-p2p` as a no-op:
+  P2P is a tp 2 policy and tp 1 ignores P2P configuration, so the gate's disabled-mode
+  `GATE_EXTRA_FLAGS="--no-tp-p2p"` forwarding reaches the golden stage unchanged.
 
 ## The artifact
 
