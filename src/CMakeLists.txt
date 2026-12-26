@@ -19,12 +19,16 @@ endif()
 # resolved themselves. The product programs keep linking the archives.
 if(BUILD_TESTING OR NINFER_BUILD_BENCHMARKS)
   ninfer_static_libraries(${PROJECT_SOURCE_DIR} archives)
-  list(JOIN archives "," whole)
+  set(whole_files "")
+  foreach(lib IN LISTS archives)
+    list(APPEND whole_files "$<TARGET_FILE:${lib}>")
+  endforeach()
+  list(JOIN whole_files "," whole)
   # A shared library needs a source of its own; all of its code comes from the archives.
   file(CONFIGURE OUTPUT ninfer_shared.cpp CONTENT "// Code from the archives linked whole.\n")
   add_library(ninfer_shared SHARED ${CMAKE_CURRENT_BINARY_DIR}/ninfer_shared.cpp)
   target_link_libraries(ninfer_shared
-    PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${whole}>"
+    PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${whole}>" ${archives}
     # Engine headers expose the CUDA runtime API, which tests and benchmarks call directly.
     INTERFACE CUDA::cudart)
   target_link_options(ninfer_shared PRIVATE LINKER:--no-undefined)
