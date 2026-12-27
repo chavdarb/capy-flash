@@ -699,8 +699,10 @@ rank 0. rank 1 allocates in `ProgramImpl::PeerRuntime` the same per-rank persist
 as rank 0 (with KV heads, GDN channels and value heads halved), and its KV page pool, execution tables
 and StateImage pool are attached at construction as mirrors of the rank 0 pools: every page
 zero/copy, row acquire/release/publish and slot zero/copy on rank 0 is replayed on rank 1's stream
-with the same physical index. The Host tier has no rank 1 copy, so tp 2 requires Host State and Host
-KV capacity of 0. Every bind, prefill step and forced-token prefill publishes the same prefill KV row
+with the same physical index. At tp 2 the Host tiers hold both ranks' halves of a checkpoint: each
+pinned Host record keeps `rank 0's half followed by rank 1's`, and each rank copies its own half on
+its own transfer stream; omitted `--host-state-slots` and `--host-kv-mib` default to 0 at tp 2 and
+explicit nonzero Host tiers are supported ([Two GPUs](../serving/options.md#two-gpus)). Every bind, prefill step and forced-token prefill publishes the same prefill KV row
 on both ranks; decode uploads the same host ingress to the frames of both ranks. CUDA Graph forks/joins
 rank 1's stream into the same capture on rank 0, and before launch gates on rank 1's committed mirror
 work. Both ranks keep the same runtime reservation, and KV capacity is solved for the rank with less

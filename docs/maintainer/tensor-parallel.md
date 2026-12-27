@@ -65,9 +65,13 @@ What the mode rejects, and where the first check sits:
 |---|---|
 | `--spec dflash2` without `--lm-head-draft` | `validate_options`; `validate_tensor_parallel` in [`load.cpp`](../../src/models/qwen3_5/load.cpp); planner |
 | KV storage other than `bf16`, `int8` and `nvfp4` | `validate_options`; `TextContext`: the head-local `[256,12,2]` attention geometry is registered for BF16, INT8-G64 and NVFP4-G16 only |
-| nonzero Host State slots or Host KV bytes | `validate_options`; `ninfer-serve` turns omitted values into 0 and rejects explicit nonzero ones ([`serve_options.cpp`](../../src/serve/serve_options.cpp)) |
 | paired (two-parent) Q4/Q5 input projections | the split routes ([`tp2/attention_split.cpp`](../../src/models/qwen3_5/execution/tp2/attention_split.cpp), [`tp2/gdn_split.cpp`](../../src/models/qwen3_5/execution/tp2/gdn_split.cpp)), first reached by the forward's startup workspace sizing |
 | a shard shape without a registered problem | the Op's shape registry, as for any unregistered shape |
+
+Omitted `--host-state-slots` and `--host-kv-mib` default to 0 at tp 2, while
+explicit nonzero Host tiers are supported and work as at tp 1, matching
+`src/serve/serve_options.cpp:1383-1395` ([`serve_options.cpp`](../../src/serve/serve_options.cpp)) and the
+canonical [Two GPUs](../serving/options.md#two-gpus) paragraph.
 
 `--tp 1` is the single-device engine. The mechanism is structural: the width-1 path passes
 no `ExecutionContext` into loading and Program construction, and every two-device branch keys off
@@ -543,8 +547,13 @@ takes the mirror's lease on the same row first (so a failure changes neither poo
 path. Rank 1 reads its row through `mirror_row()`, as `prefill_tp_binding` does for the MTP row. The
 MTP Engine test's "repeated requests" leg catches a leaked rank 1 row at a later bind.
 
-**State slots and context-cache defaults.** Rank 1 has no Host copy of KV or state, so both Host
-tiers are 0 and every checkpoint must fit a Device StateImage. `normalize_engine_options` raises the
+**State slots and context-cache defaults.** At tp 2 the Host tiers hold both ranks' halves of a
+checkpoint: each pinned Host record keeps `rank 0's half followed by rank 1's`, and each rank copies
+its own half on its own transfer stream (so the RAM cost per token is the same as on one GPU).
+Omitted `--host-state-slots` and `--host-kv-mib` default to 0 at tp 2, and
+explicit nonzero Host tiers are supported (as at tp 1); `--profile 27b` sets
+`--host-state-slots 8 --host-kv-mib 8192`
+([Two GPUs](../serving/options.md#two-gpus)). `normalize_engine_options` raises the
 tp 2 defaults to `device_state_slots = max(2C, 8)` extra slots (C = `--max-concurrency`; tp 1 uses
 `C`) and a private catalog of `max(2C, 8)` (tp 1: `2C`). Each slot costs one StateImage per rank,
 about 73 MiB for Qwen3.8-27B. `--device-state-slots` overrides the default.
