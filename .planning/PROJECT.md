@@ -12,6 +12,8 @@ Run the supported models correctly and fast on one or two 16 GB RTX 50-series GP
 
 ### Validated
 
+- ✓ P2P control is configurable: automatic peer-access detection and enablement remains the default, and explicit disable makes every `tp 2` execution path use the existing host-staged/copy transport — v1.0 (Phase 2)
+- ✓ The disable toggle is exposed through public `EngineOptions`, CLI flags for `ninfer`, `ninfer-perplexity`, and `ninfer-serve`, and `NINFER_TP_P2P`, with startup status and logs reflecting the selected mode — v1.0 (Phase 1–2)
 - ✓ Public in-tree Engine facade and CLI, HTTP server, and perplexity entry points — existing
 - ✓ Four model families covering Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini, NemoChonk Nano, and Muse Glimmer 1.5 — existing
 - ✓ Two-GPU tensor parallelism over PCIe on `sm_120a` boards, including host-staged paths when peer access is unavailable — existing
@@ -19,11 +21,11 @@ Run the supported models correctly and fast on one or two 16 GB RTX 50-series GP
 - ✓ `.ninfer` v3 artifact conversion, validation, materialization, and host-resident expert offload — existing
 - ✓ Python desktop app, installer, release packaging, and reference/conversion tooling — existing
 - ✓ CTest, pytest, and unittest suites plus pre-commit documentation/ratchet guards — existing
+- ✓ Documentation for the P2P disable toggle describes the flag, environment variable, default, precedence, restart requirement, timing-only/token-equivalence contract, and hardware-verification gap; repository guards pass — v1.0 (Phase 3, DOC-01, VER-01, VER-02)
 
 ### Active
 
-- [ ] P2P control is configurable: keep automatic peer-access detection and enablement as the default, but allow explicitly disabling P2P for all `tp 2` execution paths so the Engine consistently uses the existing host-staged/copy transport.
-- [ ] The disable toggle is exposed through public `EngineOptions`, CLI flags for `ninfer` and `ninfer-serve`, and an environment variable, with startup status and documentation reflecting the selected mode.
+*(none)*
 
 ### Out of Scope
 
@@ -33,11 +35,28 @@ Run the supported models correctly and fast on one or two 16 GB RTX 50-series GP
 
 ## Context
 
-capy-flash is a brownfield repository with a complete codebase map under `.planning/codebase/`. The public Engine lives in `include/ninfer/engine.h` and `src/runtime/engine/engine.cpp`; tensor-parallel peer access is probed and enabled in `initialize_execution()` via `ops::enable_peer_access()` in `src/ops/common/allreduce.cu`. `LoadSummary::peer_access` reports whether direct P2P is active.
+capy-flash is a brownfield repository with a complete codebase map under `.planning/codebase/`. The public Engine lives in `include/ninfer/engine.h` and `src/runtime/engine/engine.cpp`; tensor-parallel peer access is decided once in `initialize_execution()` via `ops::apply_peer_access`, backed by the CUDA-free policy in `src/ops/common/peer_access_policy.h`. The effective decision is published on `ExecutionContext::peer_access` and `LoadSummary` (`peer_access`, `peer_access_disabled`, `peer_access_warning`).
 
-Today `enable_peer_access()` enables direct peer access whenever `cudaDeviceCanAccessPeer` succeeds in both directions, and only falls back to host-staged copies when the driver denies support or mapping fails. Existing `NINFER_TP_HOST_EXCHANGE` and `NINFER_TP_PEER_OVERLAP` switches select specific eager transports; they do not disable direct peer access at the Engine level. Model programs, including Qwen3.5 and Mistral 5 TP2 programs, decide transports from the reported peer-access state.
+Every `tp 2` family reads the published fact instead of probing or enabling peer access. Configured disable clears any existing CUDA-context peer enablement best-effort and reuses the existing non-P2P transports; the pinned-host mailbox stays independent of P2P. Existing `NINFER_TP_HOST_EXCHANGE` and `NINFER_TP_PEER_OVERLAP` switches continue to select specific eager transports.
 
-The project is developed and tested on 2× RTX 5070 Ti 16 GB boards without P2P, Ryzen 9 9900X, 96 GB DDR5, CUDA 13.1. P2P-capable hardware behavior is documented as untested by maintainers, so verification must use host-side unit coverage and clearly state any hardware-bound gaps.
+The project is developed and tested on 2× RTX 5070 Ti 16 GB boards without P2P, Ryzen 9 9900X, 96 GB DDR5, CUDA 13.1. The guarded CUDA policy sequence passed on a P2P-capable 2× RTX 5060 Ti environment, but full-model direct-P2P equivalence on maintainer hardware remains an explicit unverified gap documented in Phase 3.
+
+## Current State
+
+**Shipped:** v1.0 — P2P Policy (2026-12-27)
+
+- 3 phases, 16 plans, 33 tasks across 35 commits; 69 files changed (+2,590 / −151 lines)
+- Public P2P policy surface (`EngineOptions::allow_peer_access`, `--no-tp-p2p`, `NINFER_TP_P2P`) with deterministic precedence and strict validation
+- Single Engine-startup enforcement and truthful startup status across all four model families and CLI/serve/perplexity entry points
+- Canonical documentation, passing docs/ratchet guards, and host/guarded-CUDA verification evidence
+- Known open concerns: exact full-model direct-P2P-on/off equivalence remains unverified on maintainer hardware; advisory review warnings in `03-REVIEW.md` remain open (0 critical)
+
+## Next Milestone Goals
+
+- Candidate (deferred from v1.0 requirements): machine-readable P2P mode/reason fields in `server_start` JSONL (RPT-02)
+- Candidate (deferred from v1.0 requirements): value-form `--tp-p2p auto|off` to override an inherited environment disable (CLI-03)
+- Resolve the documented direct-P2P equivalence verification gap on P2P-capable hardware when available
+- Address or triage the Phase 3 advisory review warnings as part of the next milestone's scope
 
 ## Constraints
 
@@ -51,10 +70,11 @@ The project is developed and tested on 2× RTX 5070 Ti 16 GB boards without P2P,
 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
-| Keep P2P auto-enabled by default and add an explicit disable toggle rather than replacing detection | Preserves current fast behavior on P2P-capable boards while enabling safe fallback and comparison | — Pending |
-| Apply the disable toggle to all `tp 2` P2P paths at the Engine level | Avoids inconsistent per-transport switches and guarantees the host-staged transport is used consistently by every family and entry point | — Pending |
-| Expose the toggle through `EngineOptions`, CLI flags, and an environment variable | Supports embedding, CLI/server users, launchers, and diagnostics with one underlying option | — Pending |
-| Do not support forcing P2P on when unsupported | The hardware/driver cannot provide direct peer access; failing or falling back is the correct behavior | — Pending |
+| Keep P2P auto-enabled by default and add an explicit disable toggle rather than replacing detection | Preserves current fast behavior on P2P-capable boards while enabling safe fallback and comparison | Phase 1–2: tri-state option and `NINFER_TP_P2P` precedence implemented; Engine enforcement and startup reporting shipped — ✓ Good |
+| Apply the disable toggle to all `tp 2` P2P paths at the Engine level | Avoids inconsistent per-transport switches and guarantees the host-staged transport is used consistently by every family and entry point | Phase 2: single startup policy; all four families and transports read the published fact; disabled mode clears context enablement and reuses existing non-P2P paths — ✓ Good |
+| Expose the toggle through `EngineOptions`, CLI flags, and an environment variable | Supports embedding, CLI/server users, launchers, and diagnostics with one underlying option | Phase 1–2: surface and precedence shipped for `EngineOptions`, `NINFER_TP_P2P`, and `--no-tp-p2p`; startup status/log reporting shipped; docs/guards in Phase 3 — ✓ Good |
+| Do not support forcing P2P on when unsupported | The hardware/driver cannot provide direct peer access; failing or falling back is the correct behavior | Phase 1–2: only allow/auto/disable accepted; `on`/`force` rejected; driver-denied or mapping-failed pair falls back to host-staged copies — ✓ Good |
+| Centralize peer-access decisions in a CUDA-free policy with injectable CUDA ops and a guarded real-CUDA test | Makes rollback, active-disable and warning semantics host-testable while preserving the existing transport and kernel set | Phase 2: host policy matrix and guarded CUDA sequence passed (2× RTX 5060 Ti); review findings fixed; hardware equivalence gap remains for Phase 3 — ✓ Good |
 
 ## Evolution
 
@@ -74,4 +94,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-25 after initialization*
+*Last updated: 2026-12-27 after v1.0 milestone*
