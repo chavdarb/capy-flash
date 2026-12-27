@@ -719,7 +719,10 @@ model above, whose FP8 head halves (`n124160_k5120`) it drives at up to 1,024 co
 ## 10. Tests
 
 Every two-device test uses devices 0 and 1 and returns 77 (`SKIP_RETURN_CODE 77`, reported as
-skipped) below two devices; the `*_real` tests also need `NINFER_TEST_ARTIFACT`. They are registered
+skipped) below two devices; the `*_real` tests also need `NINFER_TEST_ARTIFACT`. Test drivers that
+construct their own `ExecutionContext` keep the host-staged default, while `--require-p2p` cases
+apply the production peer-access policy before loading, run the direct path when active, skip (77)
+when the pair cannot establish it, and fail on unexpected driver errors. They are registered
 in [`tests/ops/tests.cmake`](../../tests/ops/tests.cmake), `tests/artifact/tests.cmake`,
 [`tests/models/qwen3_5/tests.cmake`](../../tests/models/qwen3_5/tests.cmake) and `tests/cmake/*.cmake`;
 [Tests](../../tests/README.md) has the run commands.

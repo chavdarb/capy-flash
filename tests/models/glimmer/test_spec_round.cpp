@@ -24,7 +24,10 @@
 // and end at different times, so that the rows and the drafts of the rounds go up and down.
 //
 // Usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] [--draft-tokens K,K,...]
-//        [--adaptive] [--rows B,B,...] [--seeds S,S,...] [--no-greedy] [--eager] [--json OUT]
+//        [--adaptive] [--rows B,B,...] [--seeds S,S,...] [--no-greedy] [--eager] [--require-p2p]
+//        [--json OUT]
+// --require-p2p applies the production peer-access policy at tp 2 before loading, runs the direct
+// path when active, and skips (77) when the pair cannot establish it.
 // A prompt file is a JSON object with "ids" (the token ids, e.g. tools/ref_gl prompts) or a list
 // of ids; without one, a fixed synthetic prompt (with --rows, one per row). Without an artifact, or
 // with an artifact without the dflash2 component, it skips (77).
@@ -36,6 +39,7 @@
 #include "models/glimmer/program/execution.h"
 #include "models/glimmer/program/program_impl.h"
 #include "models/glimmer/program/speculative/shape.h"
+#include "models/require_peer_access.h"
 
 #include <nlohmann/json.hpp>
 
@@ -85,9 +89,10 @@ struct Options {
     std::vector<std::uint32_t> drafts{3};
     std::vector<std::uint32_t> rows;
     std::vector<std::uint64_t> seeds;
-    bool greedy   = true;
-    bool graph    = true;
-    bool adaptive = false;
+    bool greedy      = true;
+    bool graph       = true;
+    bool adaptive    = false;
+    bool require_p2p = false;
     std::filesystem::path json;
 };
 
@@ -483,6 +488,10 @@ int run(const Options& options) {
     std::vector<int> ids;
     for (int device = 0; device < options.tp; ++device) { ids.push_back(device); }
     ExecutionContext execution(ids);
+    if (options.require_p2p) {
+        const int skip = test::require_direct_peer_access(execution);
+        if (skip != 0) { return skip; }
+    }
     auto model = gl::materialize_model(std::move(plan), execution);
     if (!model->weights().dflash2) { throw std::runtime_error("the drafter was not bound"); }
     const gl::execution::Parameters parameters(*model, 0);
@@ -609,12 +618,14 @@ int main(int argc, char** argv) {
                 options.adaptive = true;
             } else if (arg == "--eager") {
                 options.graph = false;
+            } else if (arg == "--require-p2p") {
+                options.require_p2p = true;
             } else if (arg == "--json") {
                 options.json = value();
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] "
                              "[--draft-tokens K,...] [--adaptive] [--rows B,...] [--seeds S,...] "
-                             "[--no-greedy] [--eager] [--json OUT]\n";
+                             "[--no-greedy] [--eager] [--require-p2p] [--json OUT]\n";
                 return 2;
             }
         }
@@ -622,6 +633,9 @@ int main(int argc, char** argv) {
             std::cout
                 << "SKIP: supply --artifact (a Glimmer artifact with the dflash2 component)\n";
             return 77;
+        }
+        if (options.require_p2p && options.tp != 2) {
+            throw std::invalid_argument("--require-p2p requires --tp 2");
         }
         if (options.max_new < 2 || options.drafts.empty() ||
             std::any_of(

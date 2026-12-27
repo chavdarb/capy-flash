@@ -715,7 +715,9 @@ First token: through the server with the profile and `--vision --vision-device 1
   `ninfer_glimmer_round_width_test` for `--adaptive-draft`, whose rounds `ninfer_glimmer_spec_round_adaptive_tp2{,_real}_test`
   check against the text without drafts) and
   `ninfer_glimmer_auto_decode_graph_tp2{,_real}_test` (rounds and fed ordinary steps from the graphs against eager,
-  the same state bytes and tokens after every call).
+  the same state bytes and tokens after every call). The synthetic decode-graph and speculative-round
+  cases also have direct-P2P entries (`ninfer_glimmer_{decode_graph,spec_round}_tp2_p2p_test`) that
+  apply the production peer-access policy before loading and skip when the pair cannot establish it.
 - Images on the GPU, with artifacts that carry the tower: `NINFER_TEST_GLIMMER_SYNTH_VISION_ARTIFACT` for
   `ninfer_glimmer_loading_vision_tp2_test` (the page-locked tower byte for byte) and `ninfer_glimmer_engine_vision_test`
   (determinism, chunks cut by images, four lanes against each alone, prefix reuse around images, a request cancelled

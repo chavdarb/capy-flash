@@ -292,7 +292,8 @@ ninfer_link_engine(ninfer_inkling2_drafter_replay PRIVATE ninfer_core ninfer::js
 # The decode step from the captured CUDA Graph against the same step run eagerly, through the
 # Program's execution (test_decode_graph.cpp): visit state and soft-capped logits byte for byte
 # after every step, on the synthetic artifact at tp 1 and tp 2 and on the real one at tp 2.
-# Without the artifacts they skip (77).
+# The tp2_p2p case enables direct peer access before loading and skips when the pair cannot
+# establish it; without the artifacts the cases skip (77).
 ninfer_add_test(ninfer_inkling2_decode_graph_tp2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_graph.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime
@@ -301,10 +302,13 @@ add_test(NAME ninfer_inkling2_decode_graph_tp1_test
   COMMAND ninfer_inkling2_decode_graph_tp2_test ${inkling2_synth_args} --tp 1)
 add_test(NAME ninfer_inkling2_decode_graph_tp2_real_test
   COMMAND ninfer_inkling2_decode_graph_tp2_test ${inkling2_real_args} --tp 2)
+add_test(NAME ninfer_inkling2_decode_graph_tp2_p2p_test
+  COMMAND ninfer_inkling2_decode_graph_tp2_test ${inkling2_synth_args} --tp 2 --require-p2p)
 set_tests_properties(
   ninfer_inkling2_decode_graph_tp2_test
   ninfer_inkling2_decode_graph_tp1_test
   ninfer_inkling2_decode_graph_tp2_real_test
+  ninfer_inkling2_decode_graph_tp2_p2p_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The loop contrast (--loopcd) on the same checks: the drafter's verification rounds against the

@@ -829,8 +829,11 @@ with each mode, the refusals), `ninfer_serve_options_test` (flags and default), 
 `ninfer_inkling2_loopcd_*` tests: the drafter's verification rounds against the greedy without
 drafter, both with the contrast (Logits at tp 1, adaptive and Hidden at tp 2, bit for bit), the
 decode graph against eager (synthetic and real), and prefix reuse with the drafter on the real
-artifact. Checked once by hand on the real model with the TF driver: w = 0 gives logits identical
-to the model without the option, the reference logits equal those of `--passes 1` bit for bit
+artifact. The synthetic decode-graph case also has a direct-P2P entry
+(`ninfer_inkling2_decode_graph_tp2_p2p_test`) that applies the production peer-access policy before
+loading and skips when the pair cannot establish it. Checked once by hand on the real model with
+the TF driver: w = 0 gives logits identical to the model without the option, the reference logits
+equal those of `--passes 1` bit for bit
 (796 rows), and the guided logits match an FP64 combination of the two dumps within 6.4e-6.
 
 **Other implementations.** omlx and inference.rs ship the same recipe for Inkling (Logits,

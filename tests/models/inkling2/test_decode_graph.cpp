@@ -7,8 +7,10 @@
 // that leave 1 .. K + 1 columns pending for the next round and longer ones, which the round
 // catches up first; after every round the licensed tokens must be the same too.
 // Usage: --artifact PATH [--tp 1|2] [--steps N] [--auto K] [--loopcd hidden|logits|adaptive
-// [--loopcd-omega W] [--loopcd-pass B]] (the model loaded with that loop contrast, W as in
-// ninfer-serve); without an artifact it skips (77).
+// [--loopcd-omega W] [--loopcd-pass B]] [--require-p2p] (the model loaded with that loop contrast,
+// W as in ninfer-serve); without an artifact it skips (77). --require-p2p applies the production
+// peer-access policy at tp 2 before loading, runs the direct path when active, and skips (77) when
+// the pair cannot establish it.
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -16,6 +18,7 @@
 #include "models/inkling2/load.h"
 #include "models/inkling2/program/execution.h"
 #include "models/inkling2/program/program_impl.h"
+#include "models/require_peer_access.h"
 
 #include <cuda_runtime.h>
 
@@ -51,7 +54,7 @@ std::optional<std::size_t> first_difference(const std::vector<std::uint8_t>& a,
 }
 
 int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uint32_t paired,
-        const LoopContrastOptions& contrast) {
+        const LoopContrastOptions& contrast, bool require_p2p) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < tp) {
         std::cout << "SKIP: needs " << tp << " CUDA devices\n";
@@ -66,6 +69,10 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
     std::vector<int> ids;
     for (int device = 0; device < tp; ++device) { ids.push_back(device); }
     ExecutionContext execution(ids);
+    if (require_p2p) {
+        const int skip = test::require_direct_peer_access(execution);
+        if (skip != 0) { return skip; }
+    }
     auto model = ink::materialize_model(std::move(plan), execution);
     const ink::execution::Parameters parameters(*model, 0);
     std::unique_ptr<const ink::execution::Parameters> peer;
@@ -215,6 +222,7 @@ int main(int argc, char** argv) {
         std::uint32_t steps = 24, paired = 0;
         LoopContrastOptions contrast;
         std::optional<float> omega;
+        bool require_p2p = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--artifact" && i + 1 < argc) {
@@ -233,11 +241,16 @@ int main(int argc, char** argv) {
                 omega = std::stof(argv[++i]);
             } else if (arg == "--loopcd-pass" && i + 1 < argc) {
                 contrast.reference_pass = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            } else if (arg == "--require-p2p") {
+                require_p2p = true;
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--steps N] [--auto K] [--loopcd "
-                             "MODE [--loopcd-omega W] [--loopcd-pass B]]\n";
+                             "MODE [--loopcd-omega W] [--loopcd-pass B]] [--require-p2p]\n";
                 return 2;
             }
+        }
+        if (require_p2p && tp != 2) {
+            throw std::invalid_argument("--require-p2p requires --tp 2");
         }
         if (omega) {
             contrast.strength = *omega;
@@ -250,7 +263,7 @@ int main(int argc, char** argv) {
             std::cout << "SKIP: supply --artifact (an Inkling 2 artifact)\n";
             return 77;
         }
-        const int failures = run(path, tp, steps, paired, contrast);
+        const int failures = run(path, tp, steps, paired, contrast, require_p2p);
         if (failures == 77) { return 77; }
         std::cout << (failures ? "FAIL" : "OK") << " inkling2 decode graph against eager, tp " << tp
                   << '\n';
