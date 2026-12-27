@@ -753,8 +753,11 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
   host where direct peer access never activated), and `NINFER_TP_P2P=off`, with host-staged runs
   matching the perplexity and golden output
   ([P2P prefill and decode comparison](../reports/p2p-prefill-decode-comparison.md)). On the
-  expert-offload models token-equivalence is conditional on unchanged expert residency, with the
-  `NINFER_QWEN4_VALIDATION=1`/`NINFER_QWEN4_EXPERT_FREEZE=1` recipe. The exact token/logit equivalence
+  expert-offload models token-equivalence is conditional on unchanged expert residency. For
+  Qwen3.8-Flash-Next exact A/B comparisons, freeze residency with `NINFER_QWEN4_VALIDATION=1` and
+  `NINFER_QWEN4_EXPERT_FREEZE=1`. `NemoChonk Nano (Mistral 5) reads none of those variables` and has
+  `no server-side freeze switch` (its `ValidationOptions::expert_freeze` is `validation-driver only`).
+  The exact token/logit equivalence
   between direct-P2P-enabled and `--no-tp-p2p` runs remains unverified remaining work. The
   maintainer 2× RTX 5070 Ti pair lacks P2P, and other boards remain unverified.
 - **P2P-enabled prefill regression** (known finding, not fixed). With direct peer access enabled,

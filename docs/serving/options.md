@@ -352,9 +352,11 @@ driver-level runs in [P2P prefill and decode comparison](../reports/p2p-prefill-
 inactive-P2P arms across the six models, the controlled Qwen4 greedy runs, and the
 `NINFER_TP_P2P=off` arm; the host-staged runs matched the perplexity and golden output. On the
 expert-offload models Qwen3.8-Flash-Next and NemoChonk Nano, timing changes can alter expert
-residency and therefore tokens, so token-equivalence is conditional on unchanged expert residency:
-freeze it with `NINFER_QWEN4_VALIDATION=1` and `NINFER_QWEN4_EXPERT_FREEZE=1` for exact A/B
-comparisons ([timing and numerics](../capy-flash/diagnostics.md)). The report records exact token/logit equivalence
+residency and therefore tokens, so token-equivalence is conditional on unchanged expert residency.
+For Qwen3.8-Flash-Next exact A/B comparisons, freeze residency with `NINFER_QWEN4_VALIDATION=1`
+and `NINFER_QWEN4_EXPERT_FREEZE=1`. `NemoChonk Nano (Mistral 5) reads none of those variables` and
+has `no server-side freeze switch`: its `ValidationOptions::expert_freeze` is `validation-driver only`
+([timing and numerics](../capy-flash/diagnostics.md)). The report records exact token/logit equivalence
 between direct-P2P-enabled and `--no-tp-p2p` runs as unverified remaining work (the P2P-toggle
 regression summary lists it), and notes that the controlled Qwen4 runs ran on a host where direct
 peer access never activated. Those runs also record a known P2P-enabled prefill regression for
