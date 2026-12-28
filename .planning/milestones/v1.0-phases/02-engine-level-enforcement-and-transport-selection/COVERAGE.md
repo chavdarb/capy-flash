@@ -1,1 +1,0 @@
-No external API integration: Phase 2 changes internal CUDA peer-access policy and transport selection only; no external API, SDK, or service is involved.
