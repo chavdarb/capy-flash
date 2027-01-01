@@ -246,13 +246,14 @@ Qwen4-35B-A3B artifact when `NINFER_TEST_QWEN4_35B_ARTIFACT` names it: the measu
 selects the device (peer-VRAM) mailbox automatically on a pair with bidirectional peer access, and
 that case checks the device selection and the storage step-downs with identical greedy tokens: a
 speculative hang steps device → host (draft on copies) → copies, and an ordinary hang steps
-device → fresh full host (with its gather slab) → copies. It also checks startup probe fallback
-with `NINFER_TP_MAILBOX_PROBE=fail-device` (device rejected, host active) and `=fail` (both
-rejected, copies with both causes recorded). It also injects a handled P2P-attribute diagnostic
-failure (startup continues on the device mailbox with native atomics `-1`) and a failed rank-1
-synchronization after a recoverable device mailbox setup failure (startup stops instead of
-continuing on host or copies). Without the variable, or when the pair does not start on the device
-mailbox, the device cases skip.
+device → fresh full host (with its gather slab) → copies. A third case rejects just the device
+startup probe and checks that the host mailbox is active with P2P still on. The cases that require
+device storage skip without the artifact or if the pair cannot use the device mailbox.
+
+The same executable uses the smaller synthetic Flash-Next artifact (`NINFER_TEST_QWEN4_ARTIFACT`)
+for the remaining startup cases, without starting an HTTP server. A rejected host probe selects
+copies. A handled P2P-attribute query error leaves the host mailbox active and reports native
+atomics as `-1`. A failed rank-1 synchronization during host mailbox replacement stops startup.
 
 The capability-evaluation coordinator has its own environment and unittest entry point:
 

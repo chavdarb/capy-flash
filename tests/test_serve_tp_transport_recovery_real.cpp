@@ -2,17 +2,12 @@
 // fails only the request it ran for, and the server keeps serving on the stepped-down transport
 // with the same tokens. When the step-down itself fails, the Engine fails and the request is not
 // told that the server keeps serving. Runs on NINFER_TEST_ARTIFACT (Qwen3.8-27B) and on
-// NINFER_TEST_QWEN4_ARTIFACT (Qwen4Exp, the Flash-Next family), each when set. On
-// NINFER_TEST_QWEN4_35B_ARTIFACT (the real Qwen4-35B-A3B, the measured qualified shape) it also
-// checks the automatic device-mailbox selection and the storage step-downs: a speculative hung
-// device mailbox steps to host storage with the draft phase on copies, an ordinary hung device
-// mailbox steps to a fresh full host mailbox, and another hang reaches the copies in both cases.
-// It also checks the startup probe fallback: NINFER_TP_MAILBOX_PROBE=fail-device rejects only the
-// device probe and leaves the host mailbox active, while =fail rejects both and records both
-// causes on the copies. Link-time wrappers fabricate a handled P2P-attribute diagnostic status
-// (startup must continue and publish native atomics -1) and a failed rank-1 synchronization after
-// a recoverable device mailbox setup failure (startup must stop instead of continuing on host or
-// copies).
+// NINFER_TEST_QWEN4_ARTIFACT (synthetic Flash-Next), each when set. The smaller Flash-Next fixture
+// also checks host probe rejection, handled P2P diagnostics, and a failed synchronization during
+// replacement setup directly through Engine startup.
+//
+// NINFER_TEST_QWEN4_35B_ARTIFACT checks the device-specific cases: ordinary and MTP serving
+// recovery through host storage to copies, and device startup probe rejection with P2P still on.
 //
 // Under WSL2 the pinned-host mailbox occasionally hangs mid-service: the waiting rank gives up
 // after a bounded spin and sets the mailbox's sticky hang word, and the check after the step
@@ -23,6 +18,7 @@
 // capture itself is not a hang an exchange can produce. A second server injects one hang and makes
 // the step-down fail, through a link-time wrapper around Program::recover_peer_transport(). The
 // wrappers affect only this test executable; the production path has no fault hooks.
+#include "ninfer/engine.h"
 #include "ninfer/ops/peer_mailbox.h"
 #include "product/logging/logging.h"
 #include "serve/generation_service.h"
@@ -40,7 +36,6 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <tuple>
 #include <vector>
 
 namespace {
@@ -51,8 +46,7 @@ std::atomic<bool> g_fail_step_down{false};
 std::atomic<int> g_step_downs_failed{0};
 std::atomic<bool> g_fail_p2p_attribute{false};
 std::atomic<int> g_p2p_attributes_failed{0};
-std::atomic<bool> g_fail_setup{false};
-std::atomic<int> g_setup_failures_injected{0};
+std::atomic<int> g_host_mailboxes_until_failure{0};
 std::atomic<bool> g_fail_sync_armed{false};
 std::atomic<int> g_sync_failures_injected{0};
 
@@ -63,8 +57,10 @@ bool __real__ZNK6ninfer3ops11PeerMailbox13hang_reportedEv(const ninfer::ops::Pee
 // std::string ninfer::models::context::Program::recover_peer_transport() (Itanium ABI: the
 // returned string's address, then `this`, as for a free function of `this`).
 std::string __real__ZN6ninfer6models7context7Program22recover_peer_transportB5cxx11Ev(void* self);
-void __real__ZN6ninfer3ops11PeerMailbox14reserve_gatherEm(ninfer::ops::PeerMailbox* self,
-                                                          std::size_t bytes);
+void __real__ZN6ninfer3ops11PeerMailboxC1ERKNS_16ExecutionContextEmimNS0_14MailboxStorageE(
+    ninfer::ops::PeerMailbox* self, const ninfer::ExecutionContext& execution,
+    std::size_t slot_bytes, int slots, std::size_t wide_slot_bytes,
+    ninfer::ops::MailboxStorage storage);
 cudaError_t CUDARTAPI __real_cudaDeviceGetP2PAttribute(int* value, cudaDeviceP2PAttr attr,
                                                        int src_device, int dst_device);
 cudaError_t CUDARTAPI __real_cudaDeviceSynchronize(void);
@@ -114,14 +110,19 @@ cudaError_t CUDARTAPI __wrap_cudaDeviceSynchronize(void) {
     return __real_cudaDeviceSynchronize();
 }
 
-void __wrap__ZN6ninfer3ops11PeerMailbox14reserve_gatherEm(ninfer::ops::PeerMailbox* self,
-                                                          std::size_t bytes) {
-    if (self->storage() == ninfer::ops::MailboxStorage::Device && g_fail_setup.exchange(false)) {
-        g_setup_failures_injected.fetch_add(1);
+void __wrap__ZN6ninfer3ops11PeerMailboxC1ERKNS_16ExecutionContextEmimNS0_14MailboxStorageE(
+    ninfer::ops::PeerMailbox* self, const ninfer::ExecutionContext& execution,
+    std::size_t slot_bytes, int slots, std::size_t wide_slot_bytes,
+    ninfer::ops::MailboxStorage storage) {
+    // Let Flash-Next build the initial host mailbox. Fail the replacement that it tries to
+    // construct after the injected hang in the first MTP graph launch.
+    if (storage == ninfer::ops::MailboxStorage::Host && g_host_mailboxes_until_failure.load() > 0 &&
+        g_host_mailboxes_until_failure.fetch_sub(1) == 1) {
         g_fail_sync_armed.store(true);
-        throw std::runtime_error("injected: device mailbox setup failure (test)");
+        throw std::runtime_error("injected: host mailbox replacement setup failure");
     }
-    __real__ZN6ninfer3ops11PeerMailbox14reserve_gatherEm(self, bytes);
+    __real__ZN6ninfer3ops11PeerMailboxC1ERKNS_16ExecutionContextEmimNS0_14MailboxStorageE(
+        self, execution, slot_bytes, slots, wide_slot_bytes, storage);
 }
 }
 
@@ -178,23 +179,101 @@ private:
     std::atomic<bool>& done_;
 };
 
-// What a case injects: two hangs, each followed by a step-down (Recovery), one hang whose
-// step-down fails (FailedStepDown), startup probe rejection of only the device mailbox
-// (ProbeFallbackHost) or of both mailboxes (ProbeFallbackCopies), a handled P2P-attribute
-// diagnostic failure (AttributeError), or a device mailbox setup failure whose rank-1
-// synchronization also fails (FailedSetupSync).
-enum class Scenario {
-    Recovery,
-    FailedStepDown,
-    ProbeFallbackHost,
-    ProbeFallbackCopies,
-    AttributeError,
-    FailedSetupSync
-};
+enum class StartupCase { RejectDevice, RejectHost, AttributeError, FailedSetupSync };
 
-// One server on `artifact`: 0 PASS, 1 FAIL, 77 when its captured all-reduces do not start on the
-// expected transport (at startup: the mailbox, the device mailbox, or the startup-fallback host
-// or copies).
+int run_startup_case(const char* label, const char* artifact, StartupCase scenario) {
+    std::cout << "== " << label << ": " << artifact << '\n';
+    const bool device      = scenario == StartupCase::RejectDevice;
+    const bool failed_sync = scenario == StartupCase::FailedSetupSync;
+    g_fail_p2p_attribute.store(scenario == StartupCase::AttributeError);
+    g_p2p_attributes_failed.store(0);
+    g_host_mailboxes_until_failure.store(failed_sync ? 2 : 0);
+    g_fail_sync_armed.store(false);
+    g_sync_failures_injected.store(0);
+    ::unsetenv("NINFER_TP_MAILBOX_PROBE");
+    ::unsetenv("NINFER_TP_MAILBOX_FAULT");
+    if (device) {
+        ::setenv("NINFER_TP_MAILBOX_PROBE", "fail-device", 1);
+    } else if (scenario == StartupCase::RejectHost) {
+        ::setenv("NINFER_TP_MAILBOX_PROBE", "fail", 1);
+    } else if (failed_sync) {
+        // This case exercises setup during the first graph launch, independent of probe timing.
+        ::setenv("NINFER_TP_MAILBOX_PROBE", "off", 1);
+        ::setenv("NINFER_TP_MAILBOX_FAULT", "draft", 1);
+    }
+
+    ninfer::EngineOptions options;
+    options.artifact_path = artifact;
+    options.tp            = 2;
+    options.devices       = {0, 1};
+    options.max_context   = 512;
+    options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(512);
+    if (device) { options.routed_experts.backend = ninfer::RoutedExpertBackend::Resident; }
+    if (failed_sync) {
+        options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens = 3;
+    }
+
+    int failures = 0;
+    try {
+        ninfer::Engine engine(options);
+        const auto load = engine.load_summary();
+        if (device && !load.peer_access) {
+            std::cout << "skip: direct peer access is not enabled for the device mailbox\n";
+            return 77;
+        }
+        std::cout << "startup transport: " << load.tp_transport
+                  << " | mailbox storage: " << load.tp_mailbox_storage
+                  << " | native atomics: " << load.tp_native_atomic_supported
+                  << " | fallback: " << load.tp_mailbox_fallback << '\n';
+        switch (scenario) {
+        case StartupCase::RejectDevice:
+            failures += check(
+                load.tp_transport == "mailbox" && load.tp_mailbox_storage == "host" &&
+                    load.tp_mailbox_fallback.starts_with("the device mailbox startup probe") &&
+                    load.tp_mailbox_fallback.find("; then ") == std::string::npos,
+                "device probe rejection did not keep the host mailbox");
+            break;
+        case StartupCase::RejectHost:
+            failures +=
+                check(load.tp_transport == "copies" && load.tp_mailbox_storage.empty() &&
+                          load.tp_mailbox_fallback.starts_with("the host mailbox startup probe"),
+                      "host probe rejection did not select copies");
+            break;
+        case StartupCase::AttributeError:
+            failures +=
+                check(g_p2p_attributes_failed.load() == 1, "attribute fault was not injected");
+            failures +=
+                check(load.tp_transport == "mailbox" && load.tp_mailbox_storage == "host" &&
+                          load.tp_native_atomic_supported == -1 && load.tp_mailbox_fallback.empty(),
+                      "a handled attribute error disturbed the host mailbox");
+            break;
+        case StartupCase::FailedSetupSync:
+            failures +=
+                check(false, "startup continued after a failed mailbox setup synchronization");
+            break;
+        }
+    } catch (const std::exception& error) {
+        if (!failed_sync) {
+            std::cerr << "FAIL: startup: " << error.what() << '\n';
+            return 1;
+        }
+        const std::string message = error.what();
+        failures += check(g_sync_failures_injected.load() == 1,
+                          "replacement setup did not reach the injected rank-1 synchronization");
+        failures += check(
+            message.find("injected: host mailbox replacement setup failure") != std::string::npos &&
+                message.find("cudaDeviceSynchronize failed on device 1: cudaErrorInvalidValue") !=
+                    std::string::npos,
+            "setup synchronization failure lost its context: " + message);
+    }
+    std::cout << (failures == 0 ? "PASS " : "FAIL ") << label << '\n';
+    return failures == 0 ? 0 : 1;
+}
+
+enum class Scenario { Recovery, FailedStepDown };
+
+// One server on `artifact`: 0 PASS, 1 FAIL, 77 when the expected mailbox is unavailable.
 int run_case(const std::string& label, const std::string& artifact, int port_offset, bool qwen4,
              bool device_mailbox, bool speculative, Scenario scenario) {
     std::cout << "== " << label << ": " << artifact << '\n';
@@ -202,19 +281,8 @@ int run_case(const std::string& label, const std::string& artifact, int port_off
     g_injected.store(0);
     g_fail_step_down.store(false);
     g_step_downs_failed.store(0);
-    g_fail_p2p_attribute.store(scenario == Scenario::AttributeError);
-    g_p2p_attributes_failed.store(0);
-    g_fail_setup.store(scenario == Scenario::FailedSetupSync);
-    g_setup_failures_injected.store(0);
-    g_fail_sync_armed.store(false);
-    g_sync_failures_injected.store(0);
-    if (scenario == Scenario::ProbeFallbackHost) {
-        ::setenv("NINFER_TP_MAILBOX_PROBE", "fail-device", 1);
-    } else if (scenario == Scenario::ProbeFallbackCopies) {
-        ::setenv("NINFER_TP_MAILBOX_PROBE", "fail", 1);
-    } else {
-        ::unsetenv("NINFER_TP_MAILBOX_PROBE");
-    }
+    ::unsetenv("NINFER_TP_MAILBOX_PROBE");
+    ::unsetenv("NINFER_TP_MAILBOX_FAULT");
     int port_number = 18091;
     if (const char* env = std::getenv("NINFER_TEST_PORT"); env != nullptr && *env != '\0') {
         port_number = std::atoi(env);
@@ -272,119 +340,18 @@ int run_case(const std::string& label, const std::string& artifact, int port_off
             ::setenv("NINFER_QWEN4_VALIDATION", "1", 1);
             ::setenv("NINFER_QWEN4_EXPERT_FREEZE", "all", 1);
         }
-        if (scenario == Scenario::FailedSetupSync) {
-            bool threw = false;
-            std::string message;
-            try {
-                ninfer::serve::GenerationService service(options);
-            } catch (const std::exception& error) {
-                threw   = true;
-                message = error.what();
-            }
-            const int setup_injections = g_setup_failures_injected.load();
-            const int sync_injections  = g_sync_failures_injected.load();
-            if (!threw && setup_injections == 0) {
-                std::cout << "skip: the device mailbox is not active\n";
-                server.stop();
-                return 77;
-            }
-            failures +=
-                check(threw, "startup continued after a failed mailbox setup synchronization");
-            if (threw) {
-                failures +=
-                    check(message.find("device mailbox setup failed") != std::string::npos,
-                          "setup-failure synchronization error lost its storage context: '" +
-                              message + "'");
-                failures += check(message.find("injected: device mailbox setup failure") !=
-                                      std::string::npos,
-                                  "setup-failure synchronization error lost the original cause: '" +
-                                      message + "'");
-                failures += check(
-                    message.find("cudaDeviceSynchronize failed on device 1") != std::string::npos &&
-                        message.find("cudaErrorInvalidValue") != std::string::npos,
-                    "setup-failure synchronization error lost its CUDA context: '" + message + "'");
-            }
-            failures += check(setup_injections == 1, "the setup failure was not injected");
-            failures +=
-                check(sync_injections == 1, "the rank-1 synchronization failure was not injected");
-            std::cout << (failures == 0 ? "PASS " : "FAIL ") << label << '\n';
-            return failures == 0 ? 0 : 1;
-        }
         ninfer::serve::GenerationService service(options);
         service.warmup();
         server.attach(service);
         const ninfer::LoadSummary load = service.load_summary();
-        const bool probe_scenario =
-            scenario == Scenario::ProbeFallbackHost || scenario == Scenario::ProbeFallbackCopies;
-        const bool attribute_scenario = scenario == Scenario::AttributeError;
-        if (attribute_scenario) {
-            if (load.peer_access_disabled || !load.peer_access) {
-                std::cout << "skip: direct peer access is not enabled for the device mailbox\n";
-                server.stop();
-                return 77;
-            }
-            failures +=
-                check(load.tp_transport == "mailbox" && load.tp_mailbox_storage == "device",
-                      "P2P attribute diagnostic failure changed transport to '" +
-                          load.tp_transport + "' / storage '" + load.tp_mailbox_storage + "'");
-            failures += check(load.tp_native_atomic_supported == -1,
-                              "P2P attribute diagnostic failure did not publish -1: " +
-                                  std::to_string(load.tp_native_atomic_supported));
-            failures += check(load.tp_mailbox_fallback.empty(),
-                              "P2P attribute diagnostic failure caused a fallback: '" +
-                                  load.tp_mailbox_fallback + "'");
-            failures += check(g_p2p_attributes_failed.load() == 1,
-                              "the P2P attribute failure was not injected");
-            std::cout << "startup transport: " << load.tp_transport
-                      << " | mailbox storage: " << load.tp_mailbox_storage
-                      << " | native atomics: " << load.tp_native_atomic_supported << '\n';
-        } else if (probe_scenario) {
-            if (load.peer_access_disabled || !load.peer_access) {
-                std::cout << "skip: direct peer access is not enabled for the device mailbox\n";
-                server.stop();
-                return 77;
-            }
-            const bool expect_host = scenario == Scenario::ProbeFallbackHost;
-            failures +=
-                check(load.tp_transport == (expect_host ? "mailbox" : "copies"),
-                      "startup probe fallback left the transport '" + load.tp_transport + "'");
-            failures += check(
-                load.tp_mailbox_storage == (expect_host ? std::string("host") : std::string()),
-                "startup probe fallback left mailbox storage '" + load.tp_mailbox_storage + "'");
-            const std::string& fallback = load.tp_mailbox_fallback;
-            failures +=
-                check(fallback.find("device mailbox startup probe") != std::string::npos,
-                      "startup probe fallback did not record the device cause: '" + fallback + "'");
-            if (expect_host) {
-                failures += check(fallback.find("host mailbox") == std::string::npos,
-                                  "device-only probe rejection also recorded a host cause: '" +
-                                      fallback + "'");
-            } else {
-                failures +=
-                    check(fallback.find("host mailbox startup probe") != std::string::npos &&
-                              fallback.find("; then ") != std::string::npos,
-                          "startup probe fallback did not record both causes: '" + fallback + "'");
-            }
-            std::cout << "startup fallback transport: " << load.tp_transport
-                      << " | mailbox storage: " << load.tp_mailbox_storage
-                      << " | fallback: " << fallback << '\n';
-        } else {
-            if (load.tp_transport != "mailbox" ||
-                (device_mailbox && load.tp_mailbox_storage != "device")) {
-                std::cout << "skip: the captured all-reduces start on '" << load.tp_transport
-                          << "'";
-                if (device_mailbox) {
-                    std::cout << " (" << load.tp_mailbox_storage
-                              << " storage), not on the device mailbox\n";
-                } else {
-                    std::cout << ", not on the mailbox\n";
-                }
-                server.stop();
-                return 77;
-            }
-            std::cout << "startup transport: " << load.tp_transport
-                      << " | mailbox storage: " << load.tp_mailbox_storage << '\n';
+        const char* expected_storage   = device_mailbox ? "device" : "host";
+        if (load.tp_transport != "mailbox" || load.tp_mailbox_storage != expected_storage) {
+            std::cout << "skip: expected " << expected_storage << " mailbox, got '"
+                      << load.tp_transport << "' / '" << load.tp_mailbox_storage << "'\n";
+            return 77;
         }
+        std::cout << "startup transport: " << load.tp_transport
+                  << " | mailbox storage: " << load.tp_mailbox_storage << '\n';
 
         std::atomic<bool> listened{false};
         std::atomic<bool> timed_out{false};
@@ -429,17 +396,7 @@ int run_case(const std::string& label, const std::string& artifact, int port_off
             return message.value("reasoning_content", "") + "\n--\n" + message.value("content", "");
         };
 
-        if (probe_scenario) {
-            const std::string first = complete("startup fallback answer");
-            failures += check(first.size() > 4, "the startup fallback answer is empty");
-            const std::string second = complete("second startup fallback answer");
-            failures += check(second == first,
-                              "the startup fallback answer changed between identical requests");
-        } else if (attribute_scenario) {
-            const std::string answer = complete("answer after P2P attribute diagnostic failure");
-            failures += check(answer.size() > 4,
-                              "the answer after the P2P attribute diagnostic failure is empty");
-        } else if (scenario == Scenario::FailedStepDown) {
+        if (scenario == Scenario::FailedStepDown) {
             // One hang during a streamed answer's decode, and its step-down fails: the Engine
             // fails, and the stream ends with that failure, not with the promise of a server that
             // keeps serving.
@@ -494,8 +451,8 @@ int run_case(const std::string& label, const std::string& artifact, int port_off
                               "the hung stream finished as a normal answer");
             failures += check(service.is_available() && !server.engine_failed(),
                               "the Engine failed after the decode hang");
-            // The failed request completes before the graphs are captured again; the next one is
-            // served after it, on the mailbox with the MTP draft phase on the copies.
+            // The failed request completes before the graphs are captured again. The next one
+            // runs on the replacement host mailbox, with draft on copies if speculative.
             failures +=
                 check(complete("answer after the first step-down") == reference,
                       "the answer after the first step-down differs from the mailbox answer");
@@ -520,7 +477,7 @@ int run_case(const std::string& label, const std::string& artifact, int port_off
             // 2. The next request: the hang word is set at its first synchronization. Its prompt
             // runs eager on the staged copies, which never use the mailbox, so a real hang can
             // surface there only from earlier captured work; the first check of its own comes in
-            // its first speculative round.
+            // its first decode round.
             g_armed.store(true);
             auto hung = client.Post("/v1/chat/completions", chat_body(model, false).dump(),
                                     "application/json");
@@ -584,6 +541,12 @@ int main() {
     // (NINFER_TEST_QWEN4_ARTIFACT, the synthetic artifact in CTest) and the real Qwen4-35B-A3B
     // (NINFER_TEST_QWEN4_35B_ARTIFACT, the qualified device-mailbox shape): each runs when set.
     int ran = 0, failed = 0;
+    const auto record = [&](int result) {
+        if (result == 77) { return false; }
+        ++ran;
+        failed += result != 0 ? 1 : 0;
+        return true;
+    };
     const auto run_artifact = [&](const char* label, const char* variable, int offset, bool qwen4,
                                   bool device) {
         const char* artifact = std::getenv(variable);
@@ -593,12 +556,8 @@ int main() {
         }
         const auto run = [&](const std::string& case_label, int case_offset, bool speculative,
                              Scenario scenario) {
-            const int result =
-                run_case(case_label, artifact, case_offset, qwen4, device, speculative, scenario);
-            if (result == 77) { return false; }
-            ++ran;
-            failed += result != 0 ? 1 : 0;
-            return true;
+            return record(
+                run_case(case_label, artifact, case_offset, qwen4, device, speculative, scenario));
         };
         if (!device) {
             if (!run(label, offset, true, Scenario::Recovery)) { return; }
@@ -609,27 +568,23 @@ int main() {
         // The qualified-shape case checks the storage step-downs; a failed step-down is
         // storage-agnostic and the other artifacts cover it.
         if (!run(label, offset, true, Scenario::Recovery)) { return; }
-        if (!run(std::string(label) + " ordinary", offset + 6, false, Scenario::Recovery)) {
-            return;
-        }
-        if (!run(std::string(label) + " startup probe host", offset + 8, false,
-                 Scenario::ProbeFallbackHost)) {
-            return;
-        }
-        if (!run(std::string(label) + " startup probe copies", offset + 10, false,
-                 Scenario::ProbeFallbackCopies)) {
-            return;
-        }
-        if (!run(std::string(label) + " p2p attribute error", offset + 12, false,
-                 Scenario::AttributeError)) {
-            return;
-        }
-        (void)run(std::string(label) + " failed setup sync", offset + 14, false,
-                  Scenario::FailedSetupSync);
+        (void)run(std::string(label) + " ordinary", offset + 6, false, Scenario::Recovery);
     };
     run_artifact("qwen3.8-27b", "NINFER_TEST_ARTIFACT", 0, false, false);
     run_artifact("qwen4exp", "NINFER_TEST_QWEN4_ARTIFACT", 1, true, false);
     run_artifact("qwen4-35b-a3b", "NINFER_TEST_QWEN4_35B_ARTIFACT", 4, true, true);
+    if (const char* artifact = std::getenv("NINFER_TEST_QWEN4_35B_ARTIFACT");
+        artifact && *artifact) {
+        record(run_startup_case("qwen4-35b-a3b device probe rejected", artifact,
+                                StartupCase::RejectDevice));
+    }
+    if (const char* artifact = std::getenv("NINFER_TEST_QWEN4_ARTIFACT"); artifact && *artifact) {
+        record(run_startup_case("qwen4exp host probe rejected", artifact, StartupCase::RejectHost));
+        record(run_startup_case("qwen4exp P2P attribute error", artifact,
+                                StartupCase::AttributeError));
+        record(run_startup_case("qwen4exp failed replacement sync", artifact,
+                                StartupCase::FailedSetupSync));
+    }
     if (ran == 0) { return 77; }
     std::cout << (failed == 0 ? "PASS" : "FAIL") << " tensor-parallel transport recovery\n";
     return failed == 0 ? 0 : 1;

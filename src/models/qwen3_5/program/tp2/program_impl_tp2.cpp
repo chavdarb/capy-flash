@@ -550,6 +550,7 @@ void ProgramImpl::start_peer_mailbox(std::size_t slot_bytes, std::size_t wide_sl
     // rejections follow the fallback chain; a Host-first setup failure propagates unless
     // allow_setup_fallback is set, while a Host replacement after a Device failure can use copies
     // except for a failed synchronization or fatal CUDA error, which always stop startup/recovery.
+    // Invalid configuration and logic errors propagate on every route.
     // probe_peer_mailbox() detaches and destroys a rejected mailbox and records its reason before
     // returning false.
     const auto try_start = [&](ops::MailboxStorage candidate, bool throw_on_host_setup_error) {
@@ -576,7 +577,7 @@ void ProgramImpl::start_peer_mailbox(std::size_t slot_bytes, std::size_t wide_sl
             }
             tp_transport_status.storage = gpu ? "device" : "host";
             return true;
-        } catch (const FatalMailboxCudaError&) { throw; } catch (const std::exception& error) {
+        } catch (const FatalMailboxCudaError&) { throw; } catch (const std::runtime_error& error) {
             if (!gpu && throw_on_host_setup_error) { throw; }
             // Graph and scratch RAII unwind first.
             continue_after_setup_failure(std::string(storage_name(candidate)) +
