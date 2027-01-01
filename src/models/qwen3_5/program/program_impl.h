@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <array>
+#include <atomic>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -117,8 +118,8 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const noexcept override;
     void reset_memory_peaks() noexcept override;
 
-    [[nodiscard]] const TpTransportStatus& tp_transport() const noexcept override {
-        return tp_transport_status;
+    [[nodiscard]] TpTransportStatus tp_transport() const noexcept override {
+        return *tp_transport_published.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool peer_exchange_timed_out() const noexcept override {

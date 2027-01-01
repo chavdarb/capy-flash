@@ -196,9 +196,12 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
     summary.host_released_bytes = host_released;
     summary.host_released_mapped_bytes =
         host_released != 0 ? loaded.storage_stats().host_pageable_mapped_bytes : 0;
-    summary.context_cost       = std::move(context_cost.summary);
-    summary.tp_transport       = instance->program->tp_transport().transport;
-    summary.tp_eager_transport = instance->program->tp_transport().eager_transport;
+    summary.context_cost               = std::move(context_cost.summary);
+    const TpTransportStatus transport  = instance->program->tp_transport();
+    summary.tp_transport               = transport.transport;
+    summary.tp_mailbox_storage         = transport.storage;
+    summary.tp_native_atomic_supported = transport.native_atomic_supported;
+    summary.tp_eager_transport         = transport.eager_transport;
     return {std::move(instance), std::move(summary), std::move(context_cost.model)};
 }
 

@@ -193,7 +193,7 @@ public:
     [[nodiscard]] virtual ExpertCacheRuntimeStats expert_cache_stats() const noexcept = 0;
     [[nodiscard]] virtual MemorySummary memory_summary() const noexcept               = 0;
     virtual void reset_memory_peaks() noexcept                                        = 0;
-    [[nodiscard]] virtual const TpTransportStatus& tp_transport() const noexcept      = 0;
+    [[nodiscard]] virtual TpTransportStatus tp_transport() const noexcept             = 0;
     [[nodiscard]] virtual bool peer_exchange_timed_out() const noexcept               = 0;
     virtual std::string recover_peer_transport()                                      = 0;
 

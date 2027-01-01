@@ -6,6 +6,11 @@
 //   [ payload rank0 slot0 .. slotN-1 ][ payload rank1 slot0 .. slotN-1 ]
 //   [ flags rank0 slot0 lane0..L-1 .. slotN-1 ][ flags rank1 ... ][ hang word ]
 //
+// Device storage instead allocates on each receiving GPU, per set:
+//   [ peer's payload slots ][ peer's flag lines ][ local epochs ]
+// For the exchange slot sets, only the shared hang word remains pinned. Extra VRAM per GPU per set
+// over Host is slots * (aligned slot bytes + 64 * lanes), excluding allocator rounding.
+//
 // Payload slots are 256-byte aligned (the vectorized exchange reads and writes 16-byte units;
 // the headroom also keeps a slot's stores on distinct cache lines). Every release flag has a
 // 64-byte line of its own (kPeerFlagStride): L per slot and rank, one per warp lane of the
@@ -15,7 +20,8 @@
 //
 // Each rank's epochs live in that rank's device memory: only that rank's kernels touch them, and
 // the epoch is read at the start of every exchange, where a pinned host read would add a PCIe round
-// trip.
+// trip. The optional gather reserved by PeerMailbox::reserve_gather() is separate from these slot
+// sets: it still has its own pinned slab and rank-local device epoch words in either storage.
 
 #include "ninfer/ops/peer_mailbox.h"
 
@@ -41,6 +47,12 @@ namespace {
 constexpr std::size_t kSlotAlignment = 256;
 
 std::size_t aligned(std::size_t bytes) {
+    // The exchange kernel takes an int vector count.
+    constexpr auto max_bytes =
+        static_cast<std::size_t>(std::numeric_limits<int>::max()) * sizeof(detail::PeerVec);
+    if (bytes > (max_bytes & ~(kSlotAlignment - 1))) {
+        throw std::invalid_argument("PeerMailbox: slot exceeds kernel vector count");
+    }
     return (bytes + kSlotAlignment - 1) & ~(kSlotAlignment - 1);
 }
 
@@ -118,14 +130,33 @@ void allocate_words(std::uint32_t* (&words)[2], const int (&devices)[2], std::si
 } // namespace
 
 PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int slots,
-                         std::size_t wide_slot_bytes)
-    : slots_(slots) {
+                         std::size_t wide_slot_bytes, MailboxStorage storage)
+    : storage_(storage), slots_(slots) {
     require_two_devices(ec, "PeerMailbox: requires an ExecutionContext with two distinct devices");
     if (slots < 2) { throw std::invalid_argument("PeerMailbox: requires at least two slots"); }
     if (slot_bytes == 0) { throw std::invalid_argument("PeerMailbox: slot bytes must be nonzero"); }
 
     devices_[0] = ec.dev[0]->device;
     devices_[1] = ec.dev[1]->device;
+
+    if (storage_ == MailboxStorage::Device) {
+        // Capability is not enablement: when the Engine's result is present it gates device
+        // storage, and a failed enablement is rejected outright.
+        if (ec.peer_access.has_value() && !*ec.peer_access) {
+            throw std::runtime_error("PeerMailbox: device storage requires enabled peer access "
+                                     "(the Engine reported peer access off)");
+        }
+        int forward = 0;
+        int reverse = 0;
+        throw_on_error(cudaDeviceCanAccessPeer(&forward, devices_[0], devices_[1]),
+                       "cudaDeviceCanAccessPeer");
+        throw_on_error(cudaDeviceCanAccessPeer(&reverse, devices_[1], devices_[0]),
+                       "cudaDeviceCanAccessPeer");
+        if (forward == 0 || reverse == 0) {
+            throw std::runtime_error(
+                "PeerMailbox: device storage requires bidirectional peer access");
+        }
+    }
 
     const std::size_t set_bytes[2] = {
         aligned(slot_bytes),
@@ -140,27 +171,68 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
             set.slot_bytes = set_bytes[index];
             set.lanes      = detail::peer_pipelined_warps(set.slot_bytes / sizeof(detail::PeerVec),
                                                           detail::kPeerPipelinedVecsPerLane);
-            const std::size_t payload_bytes = static_cast<std::size_t>(slots_) * set.slot_bytes * 2;
+            constexpr std::size_t line_bytes = detail::kPeerFlagStride * sizeof(std::uint32_t);
+            const std::size_t slot_cost      = set.slot_bytes + set.lanes * line_bytes;
+            if (static_cast<std::size_t>(slots_) >
+                (std::numeric_limits<std::size_t>::max() - line_bytes) / 2 / slot_cost) {
+                throw std::invalid_argument("PeerMailbox: slot set too large");
+            }
+            const std::size_t payload_bytes = static_cast<std::size_t>(slots_) * set.slot_bytes;
             const std::size_t flag_words    = static_cast<std::size_t>(slots_) *
                                            static_cast<std::size_t>(set.lanes) *
                                            detail::kPeerFlagStride;
-            // Both ranks' flag lines, then (ordinary set) the hang word's line.
-            const std::size_t words_bytes =
-                (2 * flag_words + (index == 0 ? detail::kPeerFlagStride : 0)) *
-                sizeof(std::uint32_t);
-            allocate_slab(set.slab, payload_bytes + words_bytes);
-            auto* base     = static_cast<std::uint8_t*>(set.slab->data());
-            set.payload[0] = base;
-            set.payload[1] = base + static_cast<std::size_t>(slots_) * set.slot_bytes;
-            auto* flags    = reinterpret_cast<std::uint32_t*>(base + payload_bytes);
-            set.flags[0]   = flags;
-            set.flags[1]   = flags + flag_words;
-            if (index == 0) { hang_ = flags + 2 * flag_words; }
-            allocate_words(set.device_words, devices_,
-                           static_cast<std::size_t>(slots_) * static_cast<std::size_t>(set.lanes));
+            const std::size_t inbox_bytes = static_cast<std::size_t>(slots_) * slot_cost;
+            const bool device             = storage_ == MailboxStorage::Device;
+            const std::size_t host_bytes  = device ? 0 : 2 * inbox_bytes;
+            const std::size_t slab_bytes  = host_bytes + (index == 0 ? line_bytes : 0);
+            if (slab_bytes != 0) {
+                allocate_slab(set.slab, slab_bytes);
+                auto* base = static_cast<std::uint8_t*>(set.slab->data());
+                if (!device) {
+                    set.payload[0] = base;
+                    set.payload[1] = base + payload_bytes;
+                    set.flags[0]   = reinterpret_cast<std::uint32_t*>(base + 2 * payload_bytes);
+                    set.flags[1]   = set.flags[0] + flag_words;
+                }
+                if (index == 0) { hang_ = reinterpret_cast<std::uint32_t*>(base + host_bytes); }
+            }
+            const std::size_t epoch_offset = device ? inbox_bytes : 0;
+            const std::size_t device_bytes =
+                epoch_offset + static_cast<std::size_t>(slots_) * set.lanes * sizeof(std::uint32_t);
+            for (int rank = 0; rank < 2; ++rank) {
+                throw_on_error(cudaSetDevice(devices_[rank]), "cudaSetDevice");
+                void* allocation = nullptr;
+                throw_on_error(cudaMalloc(&allocation, device_bytes), "cudaMalloc");
+                set.device_base[rank] = allocation;
+                auto* base            = static_cast<std::uint8_t*>(allocation);
+                if (device) {
+                    set.payload[1 - rank] = base;
+                    set.flags[1 - rank]   = reinterpret_cast<std::uint32_t*>(base + payload_bytes);
+                }
+                set.device_words[rank] = reinterpret_cast<std::uint32_t*>(base + epoch_offset);
+                // The legacy default stream does not order the Program's non-blocking streams, so
+                // the zeroing is retired here rather than left for the first captured exchange to
+                // race.
+                throw_on_error(cudaMemsetAsync(base, 0, device_bytes, nullptr), "cudaMemsetAsync");
+                throw_on_error(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize");
+            }
+            device_bytes_per_rank_ += device_bytes;
         }
         for (int rank = 0; rank < 2; ++rank) {
             throw_on_error(cudaSetDevice(devices_[rank]), "cudaSetDevice");
+            if (storage_ == MailboxStorage::Device) {
+                // Check the actual mapping from each publisher before any graph can use it.
+                for (const SlotSet& set : sets_) {
+                    if (set.slot_bytes == 0) { continue; }
+                    cudaPointerAttributes peer{};
+                    throw_on_error(cudaPointerGetAttributes(&peer, set.payload[rank]),
+                                   "cudaPointerGetAttributes");
+                    if (peer.type != cudaMemoryTypeDevice || peer.device != devices_[1 - rank] ||
+                        peer.devicePointer != set.payload[rank]) {
+                        throw std::runtime_error("PeerMailbox: peer inbox is not mapped");
+                    }
+                }
+            }
             // Loads the exchange kernels on this device now: a module cannot be loaded inside the
             // capture that first launches it.
             cudaFuncAttributes attributes{};
@@ -206,7 +278,13 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
 
 void PeerMailbox::release() noexcept {
     for (SlotSet& set : sets_) {
-        release_words(set.device_words, devices_);
+        for (int rank = 0; rank < 2; ++rank) {
+            if (set.device_base[rank] == nullptr) { continue; }
+            (void)cudaSetDevice(devices_[rank]);
+            (void)cudaFree(set.device_base[rank]);
+            set.device_base[rank]  = nullptr;
+            set.device_words[rank] = nullptr;
+        }
         set.slab.reset();
     }
     release_words(gather_.device_words, devices_);
@@ -216,7 +294,7 @@ void PeerMailbox::release() noexcept {
 PeerMailbox::~PeerMailbox() {
     const ScopedDevice scope;
     // The owner destroys every graph executable first, but a launch may still be in flight: the
-    // pinned slabs and the counters are released only once both devices retired it.
+    // inboxes and the counters are released only once both devices retired it.
     for (int rank = 0; rank < 2; ++rank) {
         if (cudaSetDevice(devices_[rank]) != cudaSuccess) { continue; }
         const cudaError_t status = cudaDeviceSynchronize();

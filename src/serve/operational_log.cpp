@@ -204,25 +204,37 @@ void log_tensor_parallel(spdlog::logger& logger, const GenerationService& servic
                 load.tp_mailbox_slot_bytes == 0
                     ? std::string()
                     : " | slot " + std::to_string(load.tp_mailbox_slot_bytes / 1024U) + " KiB";
+            const std::string storage = load.tp_mailbox_storage.empty()
+                                            ? std::string()
+                                            : " | " + load.tp_mailbox_storage + " mailbox";
+            const std::string native =
+                load.tp_native_atomic_supported < 0
+                    ? std::string()
+                    : " | native atomics " + std::to_string(load.tp_native_atomic_supported);
             if (load.tp_mailbox_probe_ms > 0.0) {
                 logger.info(
-                    "tensor parallel | captured all-reduces: {}{} | mailbox probe {:.2f} ms",
-                    load.tp_transport, slot, load.tp_mailbox_probe_ms);
+                    "tensor parallel | captured all-reduces: {}{}{}{} | mailbox probe {:.2f} ms",
+                    load.tp_transport, storage, slot, native, load.tp_mailbox_probe_ms);
             } else {
-                logger.info("tensor parallel | captured all-reduces: {}{}", load.tp_transport,
-                            slot);
+                logger.info("tensor parallel | captured all-reduces: {}{}{}{}", load.tp_transport,
+                            storage, slot, native);
             }
         }
         if (!load.tp_mailbox_fallback.empty() && load.tp_transport == "copies") {
-            logger.warn("tensor parallel | pinned-host mailbox disabled: {}; decode uses the "
+            logger.warn("tensor parallel | mailbox disabled: {}; decode uses the "
                         "cross-device copies (slower). This is expected under WSL2; pass "
                         "--no-tp-mailbox to skip the probe",
                         load.tp_mailbox_fallback);
-        } else if (!load.tp_mailbox_fallback.empty()) {
-            logger.warn("tensor parallel | pinned-host mailbox kept for the target forward "
-                        "only: {}; the MTP draft phase uses the cross-device copies. This "
+        } else if (!load.tp_mailbox_fallback.empty() &&
+                   load.tp_transport.find("draft on copies") != std::string::npos) {
+            logger.warn("tensor parallel | mailbox kept for the target forward "
+                        "only: {}; the draft phase uses the cross-device copies. This "
                         "is expected under WSL2",
                         load.tp_mailbox_fallback);
+        } else if (!load.tp_mailbox_fallback.empty()) {
+            logger.warn("tensor parallel | mailbox fallback or step-down: {}; captured "
+                        "all-reduces: {}",
+                        load.tp_mailbox_fallback, load.tp_transport);
         }
         if (!load.tp_proposal_head.empty()) {
             logger.info("tensor parallel | {} proposal head: {}",

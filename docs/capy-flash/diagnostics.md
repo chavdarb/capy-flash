@@ -193,7 +193,7 @@ The defaults are right; these are for A/B runs and tests:
 
 | variable | values | effect | class | results |
 |---|---|---|---|---|
-| `NINFER_TP_MAILBOX_PROBE` | `off`, `fail` | Skip the startup mailbox probe, or force the fallback to copies. | diagnostic | timing |
+| `NINFER_TP_MAILBOX_PROBE` | `off`, `fail`, `fail-device` | Skip the Host startup mailbox probe, fail every probe, or fail only the Device probe. A GPU mailbox always runs the probe; `fail-device` exercises the Device → Host startup fallback. | diagnostic | timing |
 | `NINFER_TP_MAILBOX_FAULT` | `draft`, `any` | Simulates a mailbox hang to test the degradation path. | diagnostic (test) | timing |
 
 For `--spec dflash2` only (the Qwen3.8-27B DFlash2 drafter; the `--profile` configurations draft with MTP):

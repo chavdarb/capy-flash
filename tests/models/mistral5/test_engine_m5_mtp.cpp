@@ -215,6 +215,13 @@ void cancelled_row(const char* artifact) {
     ninfer::GenerationResult survivor, cancelled, later;
     {
         ninfer::Engine engine(options(artifact, 2, false));
+        const ninfer::LoadSummary load = engine.load_summary();
+        // A tp 2 startup probe can legitimately step down to copies.
+        const char* expected_storage = load.tp_transport.starts_with("mailbox") ? "host" : "";
+        check(load.tp_mailbox_storage == expected_storage &&
+                  (g_tp == 2 || load.tp_mailbox_storage.empty()),
+              "cancelled row: startup transport '" + load.tp_transport + "' / storage '" +
+                  load.tp_mailbox_storage + "'");
         ninfer::GenerationHandle a =
             engine.submit(engine.prepare_tokens(long_prompt, false), greedy(200),
                           ninfer::OutputConsumerMode::Streaming);

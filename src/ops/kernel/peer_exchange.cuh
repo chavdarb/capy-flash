@@ -1,13 +1,15 @@
 #pragma once
 
-// ninfer::ops::detail - the kernels behind the pinned-host mailbox transport for TP2 collectives.
+// ninfer::ops::detail - the kernels behind the TP2 mailbox transports.
 //
 // TRANSPORT CONTRACT (why this exists). Without peer access a cross-device cudaMemcpyAsync is
 // staged by the driver through host memory, and the event chain that orders the staged copy costs
 // far more than the payload. An exchange kernel pair replaces the whole choreography: both ranks
-// run one kernel CONCURRENTLY, publish their operand into their own pinned host slot, release a
-// flag, spin on the peer's flag, then sum locally -- no events, no copy engine, no driver round
-// trip inside the exchange.
+// run one kernel CONCURRENTLY, publish their operand into their assigned slot, release a flag,
+// spin on the peer's flag, then sum locally -- no events, no copy engine, no driver round trip
+// inside the exchange. With bidirectional peer access, the slot and flags can live on the
+// receiving GPU: each rank writes remotely and polls and consumes locally. The mapped host
+// backend uses the same protocol.
 //
 // EPOCH PROTOCOL (per slot, per warp lane and rank; see PeerMailbox for how slots are assigned).
 // Each WARP is an independent mailbox lane. Warp w of the grid owns the vectors w*32*G + j*32 +
@@ -60,6 +62,7 @@
 #include <cstdint>
 
 #include "core/pdl.cuh"
+#include "ops/kernel/peer_epoch.h"
 
 namespace ninfer::ops::detail {
 
@@ -73,10 +76,49 @@ inline constexpr std::uint32_t kPeerSpinLimit = 1000000u;
 // reported a hang does not spin the full limit again at every later exchange.
 inline constexpr std::uint32_t kPeerHangProbe = 1024u;
 
-using PeerVec = uint4; // 16 bytes = 8 BF16 elements, one PCIe transaction per access
+using PeerVec = uint4; // 16 bytes = 8 BF16 elements or 4 FP32 elements
 
-// Words between two warps' release flags: a 64-byte host line each.
+// Words between two warps' release flags: 64 bytes.
 inline constexpr int kPeerFlagStride = 16;
+
+// CUDA C++'s aligned atomic load/store exception for mapped host memory does not cover peer
+// VRAM, and libcu++'s documented system-scope atomicity for GPU memory accessed by TWO GPUs
+// requires cudaDevP2PAttrNativeAtomicSupported == 1. Express the flag protocol directly in PTX
+// and rely on the PTX memory model's broader .sys release/acquire guarantee, which carries no
+// such GPU-to-GPU precondition and so also holds on a pair reporting NativeAtomicSupported == 0
+// (outside libcu++'s documented multi-GPU atomicity guarantee). The basis, by PTX ISA section:
+//   - 8.5: .sys scope covers every device and the host, so the cross-GPU release/acquire pair is
+//     in scope; both GPUs name the flag by the same UVA address through the generic proxy.
+//   - 8.7 + 8.2.4: the flag accesses are morally strong (same .sys scope, generic proxy, one
+//     aligned 4-byte location), and an aligned scalar load/store up to 64 bits is single-copy
+//     atomic. The flags are only loaded and stored, never read-modify-written, so no native peer
+//     atomic is required.
+//   - 8.8 + 8.9.5: the release/acquire patterns are cumulative. The __syncwarp before lane 0's
+//     release extends it to the other lanes' prior payload stores; the __syncwarp after the
+//     acquire hands it to the warp's payload reads.
+//   - 8.9.4: the observed release synchronizes-with the acquire, ordering this warp's peer
+//     payload reads after the peer's publish.
+//   - 9.7.15.2: bar.warp.sync (__syncwarp) supplies the warp-level memory ordering above.
+//   - 9.7.10.1: the payload reads' .cv cache hint is a performance hint only; the ordering comes
+//     from the acquire, not from .cv.
+// This reliance is validated empirically by the mandatory startup probe
+// (ProgramImpl::probe_peer_mailbox: replays, skew and a wide-slot exchange) and by the op-level
+// allreduce suite (test_allreduce*.cpp, --mailbox-matrix). The memory clobbers also keep the
+// compiler from moving payload accesses across the asm.
+__device__ __forceinline__ void peer_publish_flag(std::uint32_t* flag, std::uint32_t epoch) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(flag), "r"(epoch) : "memory");
+}
+
+template <bool Acquire>
+__device__ __forceinline__ std::uint32_t peer_load_flag(const std::uint32_t* flag) {
+    std::uint32_t epoch;
+    if constexpr (Acquire) {
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(epoch) : "l"(flag) : "memory");
+    } else {
+        asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(epoch) : "l"(flag) : "memory");
+    }
+    return epoch;
+}
 
 // Sleep between two polls of the peer's flag; kPeerSpinLimit is calibrated with it.
 inline constexpr std::uint32_t kPeerPollSleepNs = 100u;
@@ -95,11 +137,10 @@ __device__ __forceinline__ int peer_poll(std::uint32_t* line, std::uint32_t targ
                                          std::uint32_t* hang, std::uint32_t spin_limit,
                                          std::uint32_t sleep_ns) {
     using SystemWord = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>;
-    const SystemWord flag(*line);
     const SystemWord fault(*hang);
-    std::uint32_t seen  = flag.load(cuda::memory_order_acquire);
+    std::uint32_t seen  = peer_load_flag<true>(line);
     std::uint32_t spins = 0;
-    while (static_cast<std::int32_t>(seen - target) < 0) {
+    while (!peer_epoch_reached(seen, target)) {
         __nanosleep(sleep_ns);
         ++spins;
         if (spins % kPeerHangProbe == 0u &&
@@ -107,7 +148,7 @@ __device__ __forceinline__ int peer_poll(std::uint32_t* line, std::uint32_t targ
             fault.store(1u, cuda::memory_order_relaxed);
             return 0;
         }
-        seen = flag.load(cuda::memory_order_acquire);
+        seen = peer_load_flag<true>(line);
     }
     return 1;
 }
@@ -125,8 +166,7 @@ peer_exchange_lane(int warp, int lane, const PeerVec (&mine)[G], PeerVec (&peer)
                    PeerVec* mine_payload, std::uint32_t* mine_flags, const PeerVec* peer_payload,
                    std::uint32_t* peer_flags, std::uint32_t* epochs, std::uint32_t* hang, int vecs,
                    std::uint32_t spin_limit, std::uint32_t sleep_ns) {
-    using SystemWord = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>;
-    const int base   = warp * (32 * G) + lane;
+    const int base = warp * (32 * G) + lane;
 #pragma unroll
     for (int j = 0; j < G; ++j) {
         const int v = base + j * 32;
@@ -136,7 +176,7 @@ peer_exchange_lane(int warp, int lane, const PeerVec (&mine)[G], PeerVec (&peer)
     int published = 1;
     if (lane == 0) {
         const std::uint32_t target = epochs[warp] + 1u;
-        SystemWord(mine_flags[warp * kPeerFlagStride]).store(target, cuda::memory_order_release);
+        peer_publish_flag(mine_flags + warp * kPeerFlagStride, target);
         published =
             peer_poll(&peer_flags[warp * kPeerFlagStride], target, hang, spin_limit, sleep_ns);
         epochs[warp] = target;
@@ -344,7 +384,7 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_kernel(
     if (lane == 0) {
         target = epochs[warp] + 1u;
         if constexpr (kPoll == kPeerPollEarlyFence) {
-            seen = SystemWord(peer_flags[warp * kPeerFlagStride]).load(cuda::memory_order_relaxed);
+            seen = peer_load_flag<false>(peer_flags + warp * kPeerFlagStride);
         }
     }
 
@@ -368,12 +408,12 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_kernel(
     int published       = 1;
     std::uint32_t spins = 0;
     if (lane == 0) {
-        SystemWord(mine_flags[warp * kPeerFlagStride]).store(target, cuda::memory_order_release);
+        peer_publish_flag(mine_flags + warp * kPeerFlagStride, target);
         if (timed) { stamp[3] = clock64(); }
-        const SystemWord peer(peer_flags[warp * kPeerFlagStride]);
+        const auto* peer = peer_flags + warp * kPeerFlagStride;
         const SystemWord fault(*hang);
-        if constexpr (kPoll == kPeerPollAcquire) { seen = peer.load(cuda::memory_order_acquire); }
-        while (static_cast<std::int32_t>(seen - target) < 0) {
+        if constexpr (kPoll == kPeerPollAcquire) { seen = peer_load_flag<true>(peer); }
+        while (!peer_epoch_reached(seen, target)) {
             __nanosleep(tuning.sleep_ns);
             ++spins;
             if (spins % kPeerHangProbe == 0u &&
@@ -382,8 +422,7 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_kernel(
                 published = 0;
                 break;
             }
-            seen = peer.load(kPoll == kPeerPollAcquire ? cuda::memory_order_acquire
-                                                       : cuda::memory_order_relaxed);
+            seen = peer_load_flag<kPoll == kPeerPollAcquire>(peer);
         }
         if constexpr (kPoll == kPeerPollEarlyFence) {
             // Acquire: the peer payload reads below are ordered after the observed release.
@@ -628,7 +667,6 @@ inline constexpr int kPeerGatherLaneVecs = kPeerGatherThreads * kPeerGatherVecs;
 __global__ __launch_bounds__(kPeerGatherThreads) void peer_gather_publish_kernel(
     const PeerVec* block, PeerVec* payload, std::uint32_t* flags, std::uint32_t* epochs,
     std::int32_t vecs) {
-    using SystemWord = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>;
     pdl::wait_for_dependencies();
     const auto lane = static_cast<int>(blockIdx.x);
     const int base  = lane * kPeerGatherLaneVecs + static_cast<int>(threadIdx.x);
@@ -646,7 +684,7 @@ __global__ __launch_bounds__(kPeerGatherThreads) void peer_gather_publish_kernel
     __syncthreads();
     if (threadIdx.x == 0) {
         const std::uint32_t target = epochs[lane] + 1u;
-        SystemWord(flags[lane * kPeerFlagStride]).store(target, cuda::memory_order_release);
+        peer_publish_flag(flags + lane * kPeerFlagStride, target);
         epochs[lane] = target;
     }
 }

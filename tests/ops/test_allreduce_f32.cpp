@@ -9,11 +9,13 @@
 // Transports: the staged path eagerly and captured, the mailbox captured (replayed with fresh
 // inputs, back-to-back launches without host steps), FP32 payloads (with and without the BF16
 // output) interleaved with BF16 exchanges so that one mailbox slot carries both in one capture, and
-// node counts proving which transport each capture selected.
+// the mailbox's exchange count proving which transport each capture selected.
 //
 // --bench: per-exchange cost, inside a graph of 96 exchanges, of the BF16 payload [2560,T] (the
 // attention/GDN output all-reduce) and the FP32 payload [2560,T] (the MoE partials) at T = 1, 2,
 // 4, 8 on a mailbox whose slot fits the FP32 payload (the Program's sizing). Informative.
+// --mailbox-matrix [--no-peer]: Qwen4 35B captured production Ops, copies and every usable
+// mailbox storage mode. Run each configuration in a fresh process under timeout -k 5 90.
 #include "core/settled_copy.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/peer_mailbox.h"
@@ -347,8 +349,13 @@ int run_captured_case(const char* label, std::int32_t ne0, std::int32_t ne1, int
         b = make_partial(count, 702u + 2u * static_cast<std::uint32_t>(replay));
         buffers.upload(ec, a, b);
         launch_two_devices(ec, executable);
+        if (mailbox && mailbox->hang_reported()) {
+            std::cerr << label << ": mailbox timeout\n";
+            return 1;
+        }
         failures += buffers.verify(ec, std::string(label) + " replay " + std::to_string(replay),
                                    oracle(a, b, scale), true);
+        if (failures) { return failures; }
     }
     set_device(ec, 0);
     for (int launch = 0; launch < kBackToBack; ++launch) { executable.launch(ec.dev[0]->stream); }
@@ -423,11 +430,17 @@ int run_interleaved_case(const ExecutionContext& ec, const ops::PeerEvents& stag
             const auto b = make_partial(count, seed + 1u);
             moe.upload(ec, a, b);
             launch_two_devices(ec, executable);
+            if (mailbox.hang_reported()) {
+                std::cerr << "interleaved mailbox timeout\n";
+                ++failures;
+                return attention_out;
+            }
             Expected expected = oracle(a, b, sum_scale);
             expected.bf16     = oracle(a, b, out_scale).bf16;
             failures += moe.verify(
                 ec, std::string("interleaved ") + transport + " replay " + std::to_string(replay),
                 expected, true);
+            if (failures) { return attention_out; }
             for (int rank = 0; rank < 2; ++rank) {
                 set_device(ec, rank);
                 attention_out.push_back(from_device<std::uint16_t>(attention[rank]->data(), count));
@@ -437,11 +450,15 @@ int run_interleaved_case(const ExecutionContext& ec, const ops::PeerEvents& stag
         }
         return attention_out;
     };
-    int failures              = 0;
-    std::size_t mailbox_nodes = 0, staged_nodes = 0;
-    std::uint64_t mailbox_taken = 0, staged_taken = 0;
+    int failures                = 0;
+    std::size_t mailbox_nodes   = 0;
+    std::size_t staged_nodes    = 0;
+    std::uint64_t mailbox_taken = 0;
+    std::uint64_t staged_taken  = 0;
     const auto via_mailbox = run(mailbox_events, "mailbox", mailbox_nodes, mailbox_taken, failures);
-    const auto via_staged  = run(staged, "staged", staged_nodes, staged_taken, failures);
+    if (failures) { return failures; }
+    const auto via_staged = run(staged, "staged", staged_nodes, staged_taken, failures);
+    if (failures) { return failures; }
     if (mailbox_taken != 3 * kSites || mailbox_nodes != 2 * 3 * kSites) {
         std::cerr << "interleaved: " << mailbox_taken << " mailbox exchanges in " << mailbox_nodes
                   << " graph nodes, expected " << 3 * kSites << " in " << 2 * 3 * kSites << '\n';
@@ -454,6 +471,100 @@ int run_interleaved_case(const ExecutionContext& ec, const ops::PeerEvents& stag
     }
     if (mailbox.hang_reported()) {
         std::cerr << "interleaved: a mailbox exchange reported a hang\n";
+        ++failures;
+    }
+    return failures;
+}
+
+// Alternate live executables sharing a mailbox. Two sites per graph reuse the same pair of
+// slots at different warp counts; a six-token batch also exercises the independent wide set.
+int run_alternating_graphs(const ExecutionContext& ec, const ops::PeerEvents& events,
+                           const ops::PeerMailbox& mailbox) {
+    constexpr std::array<int, 3> tokens{1, 3, 6};
+    std::array<std::unique_ptr<RankBuffers>, 3> buffers;
+    const DecodeGraphPeerBridge bridge(ec.dev[0]->device, ec.dev[1]->device);
+    std::array<DecodeGraphDefinition, 3> definitions;
+    std::array<DecodeGraphExecutable, 3> graphs;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        buffers[i]    = std::make_unique<RankBuffers>(ec, 2048, tokens[i]);
+        const auto& b = *buffers[i];
+        retire_staging(ec);
+        const auto before = mailbox.captured_exchanges();
+        capture_two_devices(ec, bridge, definitions[i], [&] {
+            ops::allreduce_sum_f32(b.partial_t, b.staging_t, nullptr, ec, events);
+            ops::allreduce_sum_f32(b.partial_t, b.staging_t, &b.out_t, ec, events);
+        });
+        if (mailbox.captured_exchanges() - before != 2) {
+            std::cerr << "alternating graphs: expected two mailbox exchanges\n";
+            return 1;
+        }
+        const std::size_t nodes = definitions[i].node_count();
+        if (nodes != 4) {
+            std::cerr << "alternating graphs: " << nodes
+                      << " graph nodes, expected one kernel node per device per mailbox exchange\n";
+            return 1;
+        }
+        graphs[i].instantiate(definitions[i]);
+    }
+    std::uint32_t seed = 907;
+    for (int i : {1, 0, 2, 1, 2, 0, 1}) {
+        const auto a = make_partial(2048 * tokens[i], seed++);
+        const auto b = make_partial(a.size(), seed++);
+        buffers[i]->upload(ec, a, b);
+        launch_two_devices(ec, graphs[i]);
+        if (mailbox.hang_reported()) {
+            std::cerr << "alternating graphs: timeout\n";
+            return 1;
+        }
+        if (buffers[i]->verify(ec, "alternating graphs", oracle(a, b, 2.0), true)) { return 1; }
+    }
+    return 0;
+}
+
+// A peer that never arrives on the FP32 exchange: only rank 0 enqueues its half. The poller must
+// give up, report the hang and return before a display watchdog (about 2 s) would reset the
+// device, leaving both the FP32 partials and the BF16 output untouched (the combine is skipped).
+int run_mailbox_hang_case_f32(const ExecutionContext& ec, ops::MailboxStorage storage) {
+    constexpr std::size_t kBytes      = 256; // 64 FP32 partials, 64 BF16 outputs
+    constexpr double kWatchdogSeconds = 2.0;
+    ops::PeerMailbox lonely(ec, kBytes, 2, 0, storage);
+    if (lonely.storage() != storage || lonely.hang_reported()) {
+        std::cerr << "fp32 mailbox hang: incorrect initial storage or fault state\n";
+        return 1;
+    }
+    set_device(ec, 0);
+    GuardedDeviceBuffer partial_0(kBytes), out_0(kBytes / 2);
+    const std::vector<float> input(kBytes / 4, 3.0F);
+    partial_0.copy_from_host(input.data(), kBytes);
+    out_0.fill(0xff);
+    cuda_check(cudaDeviceSynchronize(), "fp32 mailbox hang setup");
+    const int slot   = lonely.take_capture_slot(kBytes);
+    const auto start = std::chrono::steady_clock::now();
+    lonely.enqueue_exchange_sum_f32(0, slot, partial_0.data(), kBytes, out_0.data(),
+                                    ec.dev[0]->stream);
+    cuda_check(cudaStreamSynchronize(ec.dev[0]->stream), "fp32 mailbox hang exchange");
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::cout << "fp32 mailbox hang reported after " << seconds << " s\n";
+    int failures = 0;
+    if (!lonely.hang_reported()) {
+        std::cerr << "fp32 mailbox hang: a missing peer was not reported\n";
+        return 1;
+    }
+    set_device(ec, 0);
+    failures +=
+        verify_exact("fp32 timeout skips combine",
+                     from_device<std::uint32_t>(partial_0.data(), input.size()), f32_bits(input));
+    failures += verify_exact("fp32 timeout skips bf16 output",
+                             from_device<std::uint16_t>(out_0.data(), input.size()),
+                             std::vector<std::uint16_t>(input.size(), 0xffffu));
+    if (!lonely.hang_reported()) {
+        std::cerr << "fp32 mailbox hang: fault cleared after inspection\n";
+        ++failures;
+    }
+    if (seconds > kWatchdogSeconds) {
+        std::cerr << "fp32 mailbox hang: the poller gave up after " << seconds
+                  << " s, past the display watchdog\n";
         ++failures;
     }
     return failures;
@@ -2081,7 +2192,8 @@ PackedMatrixResult run_packed_qualification_matrix(const ExecutionContext& ec, R
     PackedMatrixResult result;
     const bool direct = route == Route::DirectColumns;
     std::cerr << "packed qualification route=" << route_name(route)
-              << " peer_access=" << (ec.peer_access ? "active" : "inactive") << '\n';
+              << " peer_access=" << (ec.peer_access.value_or(false) ? "active" : "inactive")
+              << '\n';
 
     // Maximum staging size used below: [2560,4096] FP32. Pinned allocates it once; direct needs 0.
     const std::size_t max_bytes = std::size_t{2560} * 4096 * 4;
@@ -2450,10 +2562,125 @@ int run_abandoned_case(const ExecutionContext& ec, ops::HostExchange& exchange,
                               events);
 }
 
+// Qwen4 35B, K=2, two requests. Each replay starts from distinct represented inputs.
+// The first sum rounds once and the remaining 79 doublings are exact in both formats.
+// Time only launch through retirement, then verify every replay before submitting another.
+int measure_mailbox_row(const ExecutionContext& ec, const ops::PeerEvents& events,
+                        const char* transport, int tokens, bool fp32) {
+    constexpr int kSites = 80, kWarmup = 3, kSamples = 21;
+    constexpr int hidden    = 2048;
+    const std::size_t count = static_cast<std::size_t>(hidden) * tokens;
+    const auto* mailbox     = events.mailbox();
+    RankBuffers buffers(ec, hidden, tokens);
+    std::array<Tensor, 2> bf16_staging;
+    for (int r = 0; r < 2; ++r) {
+        bf16_staging[r] = Tensor(buffers.staging[r]->data(), DType::BF16, {hidden, tokens});
+    }
+    retire_staging(ec);
+    const DecodeGraphPeerBridge bridge(ec.dev[0]->device, ec.dev[1]->device);
+    DecodeGraphDefinition definition;
+    const auto before = mailbox ? mailbox->captured_exchanges() : 0;
+    capture_two_devices(ec, bridge, definition, [&] {
+        for (int site = 0; site < kSites; ++site) {
+            if (fp32) {
+                ops::allreduce_sum_f32(buffers.partial_t, buffers.staging_t, &buffers.out_t, ec,
+                                       events);
+            } else {
+                ops::allreduce_sum(buffers.out_t, bf16_staging, ec, events);
+            }
+        }
+    });
+    if (mailbox && mailbox->captured_exchanges() - before != kSites) {
+        std::cerr << transport << ": unexpected captured transport\n";
+        return 1;
+    }
+    DecodeGraphExecutable executable;
+    executable.instantiate(definition);
+    std::vector<double> samples;
+    for (int i = 0; i < kWarmup + kSamples; ++i) {
+        const auto seed = 1201u + 2u * static_cast<std::uint32_t>(i);
+        auto a          = make_partial(count, seed);
+        auto b          = make_partial(count, seed + 1);
+        if (fp32) {
+            buffers.upload(ec, a, b);
+        } else {
+            round_to_bf16(a);
+            round_to_bf16(b);
+            std::vector<std::uint16_t> bits(count);
+            for (int r = 0; r < 2; ++r) {
+                set_device(ec, r);
+                const auto& input = r == 0 ? a : b;
+                for (std::size_t j = 0; j < count; ++j) { bits[j] = f32_to_bf16(input[j]); }
+                buffers.out[r]->copy_from_host(bits.data(), count * 2);
+            }
+            retire_staging(ec);
+        }
+        const auto start = std::chrono::steady_clock::now();
+        launch_two_devices(ec, executable);
+        const std::chrono::duration<double, std::micro> elapsed =
+            std::chrono::steady_clock::now() - start;
+        if (mailbox && mailbox->hang_reported()) {
+            std::cerr << transport << ": timeout at replay " << i << '\n';
+            return 1;
+        }
+        const auto expected = oracle(a, b, std::ldexp(1.0, kSites - 1));
+        if (fp32) {
+            if (buffers.verify(ec, transport, expected, true)) { return 1; }
+        } else {
+            for (int r = 0; r < 2; ++r) {
+                set_device(ec, r);
+                const auto got = from_device<std::uint16_t>(buffers.out[r]->data(), count);
+                if (verify_exact(transport, got, expected.bf16) ||
+                    buffers.out[r]->verify_guards(transport)) {
+                    return 1;
+                }
+            }
+        }
+        if (i >= kWarmup) { samples.push_back(elapsed.count() / kSites); }
+    }
+    std::sort(samples.begin(), samples.end());
+    std::printf("%s,%s,%d,%zu,%.3f,%.3f,%.3f,exact\n", transport, fp32 ? "fp32" : "bf16", tokens,
+                count * (fp32 ? 4 : 2), samples.front(), samples[kSamples / 2], samples.back());
+    return 0;
+}
+
+int run_mailbox_matrix(const ExecutionContext& ec, bool peer_access) {
+    std::cout << "80 exchanges/replay, 3 warmups, 21 timed replays, wall us/exchange\n"
+                 "transport,dtype,tokens,bytes,min_us,median_us,max_us,sums\n";
+    const auto measure = [&](const char* name, ops::PeerMailbox* mailbox) {
+        ops::PeerEvents events(ec);
+        events.attach_mailbox(mailbox);
+        for (int tokens : {1, 3, 6}) {
+            for (bool fp32 : {false, true}) {
+                if (measure_mailbox_row(ec, events, name, tokens, fp32)) { return 1; }
+            }
+        }
+        return 0;
+    };
+    if (measure(peer_access ? "direct-copy" : "driver-staged-copy", nullptr)) { return 1; }
+    for (auto storage : {ops::MailboxStorage::Host, ops::MailboxStorage::Device}) {
+        const bool device = storage == ops::MailboxStorage::Device;
+        if (device && !peer_access) {
+            std::cout << "SKIP: device mailbox requires bidirectional peer access\n";
+            break;
+        }
+        ops::PeerMailbox mailbox(ec, 24576, 2, 49152, storage);
+        if (mailbox.storage() != storage) {
+            std::cerr << "unexpected mailbox storage\n";
+            return 1;
+        }
+        mailbox.set_release_dependents(true);
+        if (measure(device ? "device" : "host", &mailbox)) { return 1; }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool bench                  = false;
     bool bench_only             = false;
     bool require_direct_columns = false;
+    bool matrix                 = false;
+    bool no_peer                = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--bench") {
@@ -2462,9 +2689,14 @@ int main(int argc, char** argv) {
             bench_only = true;
         } else if (arg == "--require-direct-columns") {
             require_direct_columns = true;
+        } else if (arg == "--mailbox-matrix") {
+            matrix = true;
+        } else if (arg == "--no-peer" && matrix) {
+            no_peer = true;
         } else {
             std::cerr << "usage: " << argv[0]
-                      << " [--bench | --bench-only | --require-direct-columns]\n";
+                      << " [--bench | --bench-only | --require-direct-columns | "
+                         "--mailbox-matrix [--no-peer]]\n";
             return 2;
         }
     }
@@ -2499,9 +2731,14 @@ int main(int argc, char** argv) {
         }
         if (!direct_rejection_before_ok) { ++failures; }
     }
-    ec.peer_access         = ops::enable_peer_access(ec);
-    const bool peer_active = ec.peer_access;
-    std::cout << "peer access: " << (peer_active ? "enabled" : "unavailable") << '\n';
+    const bool peer_active = !no_peer && ops::enable_peer_access(ec);
+    ec.peer_access         = peer_active;
+    std::cout << "peer access: "
+              << (peer_active ? "enabled"
+                  : no_peer   ? "disabled"
+                              : "unavailable")
+              << '\n';
+    if (matrix) { return run_mailbox_matrix(ec, peer_active); }
     if (bench_only) {
         run_bench(ec);
         return 0;
@@ -2536,6 +2773,7 @@ int main(int argc, char** argv) {
     failures += run_captured_case("captured [5,1] unaligned stays staged", 5, 1, 3, false, ec,
                                   mailbox_events, &mailbox);
     failures += run_interleaved_case(ec, events, mailbox_events, mailbox);
+    failures += run_mailbox_hang_case_f32(ec, ops::MailboxStorage::Host);
     // The slot holds 40 KiB: the pair of 4 columns (24 + 12 KiB), one column whose BF16 operand
     // does not fill its last lane, and 6 columns that stay two exchanges past it.
     failures += run_pair_case("pair [3072,4] + [768,4]", 3072, 768, 4, true, 0, ec, events,
@@ -2613,7 +2851,7 @@ int main(int argc, char** argv) {
         // pair: without P2P the lane copies are driver-staged and host-ordered (direct = false).
         // Alone (the Program's layout with P2P; the closing sum is the direct pull) only with
         // peer access. [5120,2048] 1024+1024 is the 27B's chunk-2048 prefill half.
-        const bool p2p = ec.peer_access;
+        const bool p2p = ec.peer_access.value_or(false);
         ops::PeerLanes lanes(ec, p2p);
         // The closing one-call sums: [5120,2048] BF16 at most; the lanes stay unused.
         ops::HostExchange exchange(ec, exchange_capacity(std::size_t{5120} * 2048 * 2));
@@ -2831,12 +3069,12 @@ int main(int argc, char** argv) {
         int matrix_failures = 0;
         bool pinned_ran     = false;
         std::cerr << "packed qualification pinned peer_access="
-                  << (ec.peer_access ? "active" : "inactive") << '\n';
+                  << (ec.peer_access.value_or(false) ? "active" : "inactive") << '\n';
         const PackedMatrixResult pinned = run_packed_qualification_matrix(ec, Route::Pinned);
         pinned_ran                      = pinned.ran;
         matrix_failures += pinned.failures;
         synchronize_both(ec);
-        const bool direct_active = ec.peer_access;
+        const bool direct_active = ec.peer_access.value_or(false);
         std::cerr << "packed qualification direct activation="
                   << (direct_active ? "active" : "inactive") << '\n';
         bool direct_ran = false;
@@ -2856,6 +3094,32 @@ int main(int argc, char** argv) {
         if (pinned_ran && direct_ran && matrix_failures == 0 && direct_active) {
             std::cout << "packed Q3/Q4: qualified\n";
         }
+    }
+
+    if (peer_active) {
+        std::cout << "FP32: device mailbox, BF16 conversion and alternating shapes\n";
+        constexpr auto storage = ops::MailboxStorage::Device;
+        if (run_mailbox_hang_case_f32(ec, storage)) { return 1; }
+        ops::PeerMailbox device(ec, 24576, 2, 49152, storage);
+        if (device.storage() != storage || device.hang_reported()) {
+            std::cerr << "expected a fresh device mailbox\n";
+            return 1;
+        }
+        device.set_release_dependents(true);
+        ops::PeerEvents gpu(ec);
+        gpu.attach_mailbox(&device);
+        if (run_captured_case("GPU FP32 verify", 2048, 3, 5, true, ec, gpu, &device) ||
+            run_captured_case("GPU FP32 wide", 2048, 6, 5, true, ec, gpu, &device) ||
+            run_captured_case("GPU FP32 oversized", 2048, 7, 3, false, ec, gpu, &device) ||
+            run_captured_case("GPU FP32 partial warp", 260, 1, 3, true, ec, gpu, &device) ||
+            run_captured_case("GPU FP32 odd tail", 2051, 1, 3, false, ec, gpu, &device) ||
+            run_alternating_graphs(ec, gpu, device) ||
+            run_interleaved_case(ec, events, gpu, device)) {
+            return 1;
+        }
+        std::cout << "OK FP32 device mailbox\n";
+    } else {
+        std::cout << "SKIP: FP32 device mailbox requires bidirectional peer access\n";
     }
 
     if (bench) { run_bench(ec); }

@@ -101,14 +101,17 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
     if (tp == 2) {
         const auto captured   = graph->tp_transport();
         const auto uncaptured = eager->tp_transport();
-        const char* overlap =
-            execution.peer_access ? "direct peer lanes + halves" : "pinned host lanes + halves";
+        const char* overlap   = execution.peer_access.value_or(false) ? "direct peer lanes + halves"
+                                                                      : "pinned host lanes + halves";
         const char* transport =
-            execution.peer_access ? "direct peer copies" : "pinned host exchange";
+            execution.peer_access.value_or(false) ? "direct peer copies" : "pinned host exchange";
         if (captured.prefill_overlap != overlap || uncaptured.prefill_overlap != overlap ||
-            captured.transport != "mailbox" || captured.slot_bytes == 0 ||
-            uncaptured.transport != transport) {
-            std::cerr << "unexpected eager or captured transports\n";
+            captured.transport != "mailbox" || captured.storage != "host" ||
+            captured.slot_bytes == 0 || uncaptured.transport != transport ||
+            !uncaptured.storage.empty()) {
+            std::cerr << "unexpected eager or captured transports: captured='" << captured.transport
+                      << "' storage='" << captured.storage << "', eager='" << uncaptured.transport
+                      << "' storage='" << uncaptured.storage << "'\n";
             return 1;
         }
     }

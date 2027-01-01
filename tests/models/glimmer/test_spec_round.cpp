@@ -152,17 +152,20 @@ void require_transport_status(const gl::detail::ProgramExecution& run,
                               const ExecutionContext& execution, bool graph) {
     if (execution.tp != 2) { return; }
     const std::string expected_eager =
-        execution.peer_access ? "direct peer copies" : "pinned host exchange";
-    const std::string expected_prefill =
-        execution.peer_access ? "direct peer lanes + slices" : "pinned host lanes + slices";
+        execution.peer_access.value_or(false) ? "direct peer copies" : "pinned host exchange";
+    const std::string expected_prefill   = execution.peer_access.value_or(false)
+                                               ? "direct peer lanes + slices"
+                                               : "pinned host lanes + slices";
     const gl::TpTransportStatus status   = run.tp_transport();
     const std::string expected_transport = graph ? "mailbox" : expected_eager;
+    const std::string expected_storage   = graph ? "host" : "";
     if (status.eager_transport != expected_eager || status.prefill_overlap != expected_prefill ||
-        status.transport != expected_transport) {
-        throw std::runtime_error(
-            "transport status does not match peer_access=" + std::to_string(execution.peer_access) +
-            ": eager='" + status.eager_transport + "' prefill='" + status.prefill_overlap +
-            "' transport='" + status.transport + "'");
+        status.transport != expected_transport || status.storage != expected_storage) {
+        throw std::runtime_error("transport status does not match peer_access=" +
+                                 std::to_string(execution.peer_access.value_or(false)) +
+                                 ": eager='" + status.eager_transport + "' prefill='" +
+                                 status.prefill_overlap + "' transport='" + status.transport +
+                                 "' storage='" + status.storage + "'");
     }
 }
 

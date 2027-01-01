@@ -263,7 +263,7 @@ private:
 
     void reset_memory_peaks() noexcept override {}
 
-    const store::TpTransportStatus& tp_transport() const noexcept override { return transport_; }
+    store::TpTransportStatus tp_transport() const noexcept override { return transport_; }
 
     bool peer_exchange_timed_out() const noexcept override { return false; }
 

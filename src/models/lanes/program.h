@@ -36,7 +36,9 @@ namespace ninfer::models::lanes {
 // The transport of the tp 2 all-reduces; see LoadSummary::tp_transport. Empty at tp 1.
 struct TpTransportStatus {
     std::string transport;
-    double probe_ms = 0.0;
+    std::string storage;
+    double probe_ms             = 0.0;
+    int native_atomic_supported = -1;
     std::string fallback;
     std::size_t slot_bytes = 0;
     std::string proposal_head;

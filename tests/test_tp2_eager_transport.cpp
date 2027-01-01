@@ -1,8 +1,10 @@
-// The tp 2 eager transport decision (models/qwen3_5/program/tp2/eager_transport.h), host only.
+// The tp 2 eager and captured transport decisions (models/qwen3_5/program/tp2/eager_transport.h
+// and captured_transport.h), host only.
 // The property that matters for boards without P2P: for every input without peer access and
 // without NINFER_TP_PEER_OVERLAP=force, no PeerLanes are attached and the HostExchange decision is
 // the reference rule below, so their eager path is the HostExchange alone.
 
+#include "models/qwen3_5/program/tp2/captured_transport.h"
 #include "models/qwen3_5/program/tp2/eager_transport.h"
 #include "models/qwen3_5/program/tp2/tp_ar_payload.h"
 
@@ -19,6 +21,8 @@
 namespace {
 
 using ninfer::models::qwen3_5::detail::tp2_eager_transport;
+using ninfer::models::qwen3_5::detail::captured_transport;
+using ninfer::models::qwen3_5::detail::CapturedTransport;
 
 int check(bool condition, const std::string& message) {
     if (condition) { return 0; }
@@ -187,6 +191,18 @@ int run_payload_resolver_matrix() {
     return failures;
 }
 
+// The captured-transport rule, written independently: opting out keeps Copies; a requested
+// route with peer access and a qualified enablement is Device unless the "host" test override
+// asks for Host; every other requested route (no peer access, or an unqualified shape such as
+// 27B and Flash-Next on a P2P pair) stays on the pinned-host mailbox. No test value overrides
+// those gates.
+CapturedTransport reference_captured_transport(bool requested, bool peer_access, bool qualified,
+                                               std::string_view test) {
+    if (!requested) { return CapturedTransport::Copies; }
+    if (peer_access && qualified && test != "host") { return CapturedTransport::Device; }
+    return CapturedTransport::Host;
+}
+
 } // namespace
 
 int main() {
@@ -265,8 +281,42 @@ int main() {
         const auto t = tp2_eager_transport(true, true, "", "");
         failures += check(t.host_exchange && !t.peer_lanes, "P2P elastic: host exchange only");
     }
+    // 10. The captured-transport decision table against the independent reference rule: every
+    //     requested x peer_access x qualified combination under each test value.
+    const std::string_view capture_tests[] = {"", "host", "device", "other"};
+    for (const bool requested : {false, true}) {
+        for (const bool peer : {false, true}) {
+            for (const bool qualified : {false, true}) {
+                for (const std::string_view test : capture_tests) {
+                    const auto c            = captured_transport(requested, peer, qualified, test);
+                    const std::string label = "requested=" + std::to_string(requested) +
+                                              " peer=" + std::to_string(peer) +
+                                              " qualified=" + std::to_string(qualified) +
+                                              " test='" + std::string(test) + "'";
+                    failures +=
+                        check(c == reference_captured_transport(requested, peer, qualified, test),
+                              label + ": captured transport differs from the reference rule");
+                }
+            }
+        }
+    }
+    // 11. The test override cannot override the opt-out or failed enablement; an unqualified
+    //     model stays on the host mailbox either way (27B and Flash-Next with P2P).
+    failures += check(captured_transport(false, true, true, "host") == CapturedTransport::Copies,
+                      "opt-out keeps Copies under the host override");
+    failures += check(captured_transport(true, false, true, "host") == CapturedTransport::Host,
+                      "failed enablement keeps Host under the host override");
+    failures += check(captured_transport(true, true, false, "host") == CapturedTransport::Host,
+                      "unqualified keeps Host under the host override");
     static_assert(tp2_eager_transport(true, false, "", "").peer_lanes);
     static_assert(!tp2_eager_transport(false, false, "", "").peer_lanes);
+    static_assert(captured_transport(true, true, true, "") == CapturedTransport::Device);
+    static_assert(captured_transport(true, true, true, "host") == CapturedTransport::Host);
+    static_assert(captured_transport(true, true, false, "device") == CapturedTransport::Host);
+    static_assert(captured_transport(true, false, true, "device") == CapturedTransport::Host);
+    static_assert(captured_transport(true, false, false, "") == CapturedTransport::Host);
+    static_assert(captured_transport(false, false, true, "") == CapturedTransport::Copies);
+    static_assert(captured_transport(false, true, true, "device") == CapturedTransport::Copies);
     failures += run_payload_resolver_matrix();
     if (failures != 0) {
         std::cout << "FAIL tp2_eager_transport\n";

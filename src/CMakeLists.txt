@@ -19,14 +19,24 @@ endif()
 # resolved themselves. The product programs keep linking the archives.
 if(BUILD_TESTING OR NINFER_BUILD_BENCHMARKS)
   ninfer_static_libraries(${PROJECT_SOURCE_DIR} archives)
-  list(JOIN archives "," whole)
   # A shared library needs a source of its own; all of its code comes from the archives.
   file(CONFIGURE OUTPUT ninfer_shared.cpp CONTENT "// Code from the archives linked whole.\n")
   add_library(ninfer_shared SHARED ${CMAKE_CURRENT_BINARY_DIR}/ninfer_shared.cpp)
-  target_link_libraries(ninfer_shared
-    PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${whole}>"
-    # Engine headers expose the CUDA runtime API, which tests and benchmarks call directly.
-    INTERFACE CUDA::cudart)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR
+     CMAKE_CXX_COMPILER_ID STREQUAL "NVIDIA")
+    # CMake 3.28 rejects $<LINK_LIBRARY:WHOLE_ARCHIVE,...> when an archive is also reached with the
+    # default feature through another archive's link interface. The raw linker flags are equivalent
+    # and work on every required CMake version.
+    target_link_libraries(ninfer_shared
+      PRIVATE -Wl,--whole-archive ${archives} -Wl,--no-whole-archive
+      # Engine headers expose the CUDA runtime API, which tests and benchmarks call directly.
+      INTERFACE CUDA::cudart)
+  else()
+    list(JOIN archives "," whole)
+    target_link_libraries(ninfer_shared
+      PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${whole}>"
+      INTERFACE CUDA::cudart)
+  endif()
   target_link_options(ninfer_shared PRIVATE LINKER:--no-undefined)
   set_target_properties(ninfer_shared PROPERTIES
     NINFER_ARCHIVES "${archives}"

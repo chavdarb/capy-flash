@@ -398,7 +398,8 @@ int main() {
     try {
         ExecutionContext ec({0, 1});
         ec.peer_access = ops::enable_peer_access(ec);
-        std::cout << "peer access: " << (ec.peer_access ? "direct" : "host-staged") << '\n';
+        std::cout << "peer access: " << (ec.peer_access.value_or(false) ? "direct" : "host-staged")
+                  << '\n';
         ops::PeerEvents events(ec);
         failures += run_all(ec, events, "uva copy");
         // Rank 1's widest block: [100512,3] BF16.

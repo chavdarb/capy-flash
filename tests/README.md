@@ -241,6 +241,19 @@ Unconfigured, the Engine tests read the shell variables of the same names and sk
 `ninfer_qwen4_loading_interop_test` writes its own tiny checkpoint and artifacts (a few MB, seconds
 on the CPU) and needs only torch and safetensors in `Python3_EXECUTABLE`.
 
+The transport recovery test (`ninfer_serve_tp_transport_recovery_real_test`) also runs on the real
+Qwen4-35B-A3B artifact when `NINFER_TEST_QWEN4_35B_ARTIFACT` names it: the measured qualified shape
+selects the device (peer-VRAM) mailbox automatically on a pair with bidirectional peer access, and
+that case checks the device selection and the storage step-downs with identical greedy tokens: a
+speculative hang steps device → host (draft on copies) → copies, and an ordinary hang steps
+device → fresh full host (with its gather slab) → copies. It also checks startup probe fallback
+with `NINFER_TP_MAILBOX_PROBE=fail-device` (device rejected, host active) and `=fail` (both
+rejected, copies with both causes recorded). It also injects a handled P2P-attribute diagnostic
+failure (startup continues on the device mailbox with native atomics `-1`) and a failed rank-1
+synchronization after a recoverable device mailbox setup failure (startup stops instead of
+continuing on host or copies). Without the variable, or when the pair does not start on the device
+mailbox, the device cases skip.
+
 The capability-evaluation coordinator has its own environment and unittest entry point:
 
 ```bash

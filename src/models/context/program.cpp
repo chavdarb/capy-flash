@@ -537,7 +537,7 @@ MemorySummary Program::memory_summary() const noexcept { return impl_->memory_su
 
 void Program::reset_memory_peaks() noexcept { impl_->reset_memory_peaks(); }
 
-const TpTransportStatus& Program::tp_transport() const noexcept { return impl_->tp_transport(); }
+TpTransportStatus Program::tp_transport() const noexcept { return impl_->tp_transport(); }
 
 void Program::install_script_mask(std::span<const std::uint32_t> words) {
     impl_->grammar_masks.install_script(words);

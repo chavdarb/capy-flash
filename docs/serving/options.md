@@ -75,7 +75,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized and the encode workspace is planned for `N` | `16384`; Inkling 2 and Muse Glimmer `4096` |
 | `--max-prompt-vision-tokens N` | merged Vision tokens of all images and videos in one prompt, at least `--max-vision-tokens`; a prompt over it gets HTTP 400 `media_budget_exceeded` (an agent that resends a screenshot every turn reaches the default in a long session). One prompt at `N` holds `N` x 12 KiB of prepared patches (Inkling 2: `N` x 9,600 bytes, Muse Glimmer: `N` x 9,408), which `--media-live-mib` must fit (checked at startup; the default 2,048 MiB holds 174,762, for Inkling 2 223,696, for Muse Glimmer 228,261), and a higher `N` lets fewer prompts prepare media at the same time | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
-| `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | mailbox on |
+| `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | automatic; pinned host without P2P, peer-GPU mailbox on qualified Qwen4-35B-A3B pairs with bidirectional P2P |
 | `--no-tp-p2p` | disable direct peer access at `--tp 2` (automatic driver-gated detection otherwise); ignored at `--tp 1`; see [Two GPUs](#two-gpus) | auto (P2P detected by driver) |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU: frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B, 0.86 GiB for Inkling 2 Mini, and 0.19 GiB more for the codebooks of Inkling's DFlash2 drafter, which go there too) for the KV pool, identical results; see [Two GPUs](#two-gpus) | off |
 | `--host-pinned-max-gib G` | keep at most `G` GiB of the host-mapped weights (Flash-Next expert banks) page-locked; the banks of the least used layers beyond it stay in pageable RAM (CPU reads them in place, GPU copies go through a pinned staging ring, no prefill streaming for them); slower where pageable, and on long prompts the tokens can differ from a fully pinned run (the CPU computes those layers' experts instead of streaming them). Unset: the whole page-locked allocation is tried first and the fallback starts only if the driver refuses it (Windows WDDM / WSL2). With `--kv-ram-active` its Host KV planes count in the limit (the weights keep the rest page-locked). `NINFER_HOST_PINNED_MAX_GIB` also sets it | no limit |
@@ -316,16 +316,28 @@ Every layer ends in two cross-device all-reduces. Prefill and eager decode move 
 stream-ordered device-to-device copies, which the driver stages through host memory when the GPUs
 have no peer access. In CUDA Graph decode, an all-reduce of one request's activation (the hidden
 state across the verified columns) instead runs one kernel per GPU that exchanges the two halves
-through a small pinned host mailbox, which costs far less than the staged copies' event chain;
-wider multi-request payloads keep the copies. Both transports give identical results.
-The mailbox is used with or without direct P2P between the two GPUs. `--no-tp-mailbox` keeps every
-all-reduce on the copies, for comparison. If a mailbox exchange ever waits too long for the other
-GPU (under WSL2 it occasionally does while serving), the two ranks' results have diverged: the
-requests that were running fail with HTTP 503 (`service_unavailable`, an error event on a stream
-already started), the context cache is dropped, the transport steps down once (the MTP draft
-phase onto the copies, then the copies everywhere) and the CUDA Graphs are captured again (as long
-as the `CUDA graphs ready` step of startup takes); queued requests are then served, with the same
-tokens. The log records it as an
+through a mailbox, which costs far less than the staged copies' event chain; wider multi-request
+payloads keep the copies. Both transports give identical results.
+Without peer access the mailbox is in pinned host memory. On a qualified Qwen4-35B-A3B pair, when
+the Engine has enabled peer access in both directions, the mailbox is in the receiving GPU's VRAM:
+each rank writes into its peer's inbox over PCIe and polls locally. Every other requested model keeps the
+pinned-host mailbox with or without P2P (Qwen3.8-27B, Flash-Next and the other families); only the
+qualified Qwen4-35B-A3B uses the peer-VRAM inbox on a P2P pair. `--no-tp-mailbox` keeps every all-reduce on the copies, for comparison. If a
+mailbox exchange ever waits too long for the other GPU (under WSL2 it occasionally does while
+serving), the two ranks' results have diverged: the requests that were running fail with HTTP 503
+(`service_unavailable`, an error event on a stream already started), the context cache is dropped,
+the transport steps down once per hang and the CUDA Graphs are captured again (as long as the
+`CUDA graphs ready` step of startup takes); queued requests are then served, with the same tokens.
+A hung device mailbox first steps to a fresh pinned-host mailbox: without MTP/DFlash2 it becomes a
+full host mailbox (keeping the gather slab) and the next hang reaches the copies; with MTP/DFlash2
+its draft phase moves to the copies and its gather slab is omitted, and the next hang reaches the
+copies. A host mailbox with MTP/DFlash2 moves the draft phase to the copies first, then the copies
+everywhere; without MTP/DFlash2 one host hang reaches the copies at once. At startup, a device
+mailbox that fails setup or whose probe rejects it is destroyed and replaced by an ordinary
+pinned-host mailbox with the same slot and gather sizes under the normal host probe policy; if
+that replacement also fails recoverably, the transport stays on the copies and both causes are
+recorded. A Host-first configuration keeps failing startup on a setup or allocation error, and a
+rejected Host probe goes to the copies. The log records the timeout as an
 `[engine] warning: a tensor-parallel exchange timed out while serving` line. Only when nothing is
 left to step down to, or the graphs cannot be captured again, is it an Engine-wide failure.
 

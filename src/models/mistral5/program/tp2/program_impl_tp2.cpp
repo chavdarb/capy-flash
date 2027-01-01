@@ -120,7 +120,7 @@ void ProgramImpl::construct_tensor_parallel(
             // The Engine publishes the effective peer-access fact on ExecutionContext.
             // With peer access and no HostExchange the split-phase sums take ops::PeerLanes (the
             // direct copy on a side stream per rank), as eager_transport.h decides.
-            const bool peer_access = execution_context->peer_access;
+            const bool peer_access = execution_context->peer_access.value_or(false);
             const Tp2EagerTransport eager =
                 tp2_eager_transport(peer_access, plan.persistent.index_bytes != 0);
             if (eager.peer_lanes) {
@@ -372,6 +372,7 @@ void ProgramImpl::probe_peer_mailbox() {
     tp_transport_status.probe_ms = elapsed_ms;
     if (!hang && selected && elapsed_ms <= kMaxRoundTripMs) {
         tp_transport_status.transport = "mailbox";
+        tp_transport_status.storage   = "host";
         return;
     }
     if (hang) {
@@ -384,6 +385,7 @@ void ProgramImpl::probe_peer_mailbox() {
     }
     tp_transport_status.transport  = "copies";
     tp_transport_status.slot_bytes = 0;
+    tp_transport_status.storage.clear();
     peer_events->attach_mailbox(nullptr);
     peer_mailbox.reset();
 }
@@ -428,11 +430,13 @@ bool ProgramImpl::degrade_peer_mailbox(std::string_view when) {
         peer_mailbox->set_l2_prefetch_budget(prefetch_budget);
         peer_events->attach_mailbox(&*peer_mailbox);
         tp_transport_status.transport = "mailbox, MTP draft on copies";
+        tp_transport_status.storage   = "host";
         return true;
     }
     tp_execution->staged_draft_collectives = false;
     tp_transport_status.transport          = "copies";
     tp_transport_status.slot_bytes         = 0;
+    tp_transport_status.storage.clear();
     return true;
 }
 

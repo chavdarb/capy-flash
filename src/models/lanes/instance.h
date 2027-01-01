@@ -165,13 +165,16 @@ construct_model(const EngineOptions& options, ExecutionContext& execution) {
 
     LoadSummary summary =
         runtime::storage_summary(instance->model->storage_stats(), execution, start);
-    summary.turn_anchors       = 0;
-    summary.model_name         = instance->model->info().name;
-    summary.prefill_signature  = signature;
-    summary.context_cost       = std::move(context_cost.summary);
-    summary.tp_transport       = instance->program->tp_transport().transport;
-    summary.tp_eager_transport = instance->program->tp_transport().eager_transport;
-    summary.tp_prefill_overlap = instance->program->tp_transport().prefill_overlap;
+    summary.turn_anchors               = 0;
+    summary.model_name                 = instance->model->info().name;
+    summary.prefill_signature          = signature;
+    summary.context_cost               = std::move(context_cost.summary);
+    const auto transport               = instance->program->tp_transport();
+    summary.tp_transport               = transport.transport;
+    summary.tp_mailbox_storage         = transport.storage;
+    summary.tp_native_atomic_supported = transport.native_atomic_supported;
+    summary.tp_eager_transport         = transport.eager_transport;
+    summary.tp_prefill_overlap         = transport.prefill_overlap;
     Startup::describe(*instance, summary);
     if constexpr (kAdapts) {
         if (adapter) { Startup::describe_adapter(*adapter, options, summary); }

@@ -50,12 +50,18 @@ public:
     virtual ~EngineFamily() = default;
 
     [[nodiscard]] virtual const LoadSummary& load_summary() const noexcept = 0;
-    [[nodiscard]] virtual ModelSamplingDefaults sampling_defaults() const  = 0;
-    [[nodiscard]] virtual MemorySummary memory_summary() const             = 0;
-    [[nodiscard]] virtual MediaCacheSummary media_cache_summary() const    = 0;
-    [[nodiscard]] virtual RuntimeStats runtime_stats() const               = 0;
-    [[nodiscard]] virtual bool is_available() const                        = 0;
-    virtual void reset_memory_peaks() noexcept                             = 0;
+
+    // Refreshes the live transport fields from a thread-safe Program snapshot. Only Qwen overrides
+    // this, publishing its atomically replaced transport status; the other families keep their
+    // startup summary (Mistral's state is not concurrently readable).
+    virtual void refresh_load_summary(LoadSummary&) const noexcept {}
+
+    [[nodiscard]] virtual ModelSamplingDefaults sampling_defaults() const = 0;
+    [[nodiscard]] virtual MemorySummary memory_summary() const            = 0;
+    [[nodiscard]] virtual MediaCacheSummary media_cache_summary() const   = 0;
+    [[nodiscard]] virtual RuntimeStats runtime_stats() const              = 0;
+    [[nodiscard]] virtual bool is_available() const                       = 0;
+    virtual void reset_memory_peaks() noexcept                            = 0;
 
     // A prompt longer than the Engine's max_context throws RequestError ContextLengthExceeded.
     [[nodiscard]] virtual EnginePrompt prepare(PromptInput input,

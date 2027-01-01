@@ -50,8 +50,13 @@ is a stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice)` over
 unified virtual addresses: a direct PCIe copy with peer access, staged by the driver through host
 memory without it, as on the GeForce boards the mode was verified on. `cudaMemcpyPeerAsync` is not
 used because stream capture rejects it (`pull_peer` in
-[`allreduce.cu`](../../src/ops/common/allreduce.cu)). Peer access does not change the captured
-transport: the pinned-host mailbox (§4) is used with and without it. `HostExchange` has two routes:
+[`allreduce.cu`](../../src/ops/common/allreduce.cu)). The enablement result rides on
+`ExecutionContext::peer_access`. With the Engine's bilateral enablement, the qualified
+Qwen4-35B-A3B shape selects the device (peer-VRAM) mailbox (`captured_transport.h`,
+`construct_tensor_parallel` in
+[`program_impl_tp2.cpp`](../../src/models/qwen3_5/program/tp2/program_impl_tp2.cpp)); every other
+family and Qwen shape (27B, Flash-Next) keeps the pinned-host mailbox with or without P2P. Without
+peer access the mailbox is pinned host (§4). `HostExchange` has two routes:
 `Route::Pinned` moves ordinary eligible eager exchanges and Qwen4 packed prefill through pinned host
 buffers with `cudaMemcpyDeviceToHost`/`cudaMemcpyHostToDevice`; `Route::DirectColumns` serves Qwen4
 packed prefill on effective peer access with non-elastic device-arena staging, moving packed column
@@ -225,20 +230,47 @@ instance per stream pair, owned by the Program; inside a capture that enrolls bo
 become graph edges. Without peer access the driver stages each pull through host memory, and the
 event chain costs more than the payload.
 
-### 4.2 The pinned-host mailbox
+<a id="42-the-pinned-host-mailbox"></a>
+### 4.2 The mailbox: pinned host or peer VRAM
 
 `ops::PeerMailbox` ([`peer_mailbox.h`](../../include/ninfer/ops/peer_mailbox.h),
-[`peer_mailbox.cu`](../../src/ops/common/peer_mailbox.cu)) owns a pinned, UVA-mapped host slab (per
-rank and slot one payload and one release word, plus a hang word) and per-device arrival and epoch
-words. `captured_mailbox` in `allreduce.cu` routes an `allreduce_sum` through it when a mailbox is
-attached to the `PeerEvents` and serves this pair, no `PeerEvents::StagedScope` is open, the payload
-is whole aligned 16-byte vectors within one slot, and **both** ranks' streams are capturing into the
-same capture. The call then becomes one exchange kernel per device
-([`peer_exchange.cuh`](../../src/ops/kernel/peer_exchange.cuh)): each writes its partial to its own
-host slot, fences, releases a per-slot epoch flag, spins on the peer's flag, reads the peer's slot
-and combines with the staged path's arithmetic, so the two transports are bit-identical. Flags carry
-epochs rather than 0/1, so replays need no host reset, and two alternating slots suffice for any
-sequence of captured exchanges (the "slot reuse" argument in the kernel header).
+[`peer_mailbox.cu`](../../src/ops/common/peer_mailbox.cu)) owns the slots and flags the exchange
+kernels run on, in one of two storages (`MailboxStorage`). **Host**: one pinned, UVA-mapped slab
+per slot set holds both ranks' payload slots and release lines, plus the shared hang word.
+**Device**: each GPU owns the inbox its peer writes — one allocation per set on the receiving GPU
+holding [the peer's payload slots][the peer's flag lines][the local epochs] — and the shared hang
+word is the only pinned allocation for the exchange slot sets. In both modes each rank's exchange
+epoch words live in that rank's own device memory (the epoch is read at the start of every
+exchange, where a pinned host read would add a PCIe round trip). The optional gather reserved by
+`PeerMailbox::reserve_gather()` is separate: it still has its own pinned slab and rank-local device
+epoch words in either mode. The `payload[]`/`flags[]` pointers are indexed by publisher: in device
+mode they point into `device_base[1 - publisher]`, so a rank publishes into the peer's VRAM over
+PCIe and polls and reads its own inbox locally. `captured_mailbox` in `allreduce.cu` routes an
+`allreduce_sum` through it when a mailbox is attached to the `PeerEvents` and serves this pair, no
+`PeerEvents::StagedScope` is open, the payload is whole aligned 16-byte vectors within one slot,
+and **both** ranks' streams are capturing into the same capture. The call then becomes one exchange
+kernel per device ([`peer_exchange.cuh`](../../src/ops/kernel/peer_exchange.cuh)): each writes its
+partial to its slot, fences, releases a per-slot epoch flag, spins on the peer's flag, reads the
+peer's slot and combines with the staged path's arithmetic, so the two transports are bit-identical.
+Flags carry epochs rather than 0/1, so replays need no host reset, and two alternating slots suffice
+for any sequence of captured exchanges (the "slot reuse" argument in the kernel header). The
+protocol and its arithmetic are the same in either storage.
+
+The Program picks the storage once, in `construct_tensor_parallel`
+([`program_impl_tp2.cpp`](../../src/models/qwen3_5/program/tp2/program_impl_tp2.cpp),
+[`captured_transport.h`](../../src/models/qwen3_5/program/tp2/captured_transport.h)): without peer
+access the mailbox is Host; with the Engine's bilateral enablement only the qualified
+Qwen4-35B-A3B shape takes Device — hidden 2048, 40 layers, 256 routed experts at top-8, MoE and
+shared intermediate 512, the measured configuration — and every other Qwen shape, including
+Qwen3.8-27B and Flash-Next on a P2P pair, stays on the pinned-host mailbox. The device constructor rejects a failed Engine enablement, checks
+`cudaDeviceCanAccessPeer` in both directions and verifies each inbox's actual peer mapping
+(`cudaPointerGetAttributes`) before any graph can use it. Device is an attempt: if Device setup
+fails recoverably or its startup probe rejects it, `start_peer_mailbox` detaches and destroys that
+candidate and tries an ordinary Host mailbox with the same slot and gather sizes and the normal
+Host probe policy. If that Host replacement also fails recoverably, the transport stays on copies
+and `tp_mailbox_fallback` records both causes. A Host-first configuration keeps its existing
+behavior: a Host setup/allocation error fails startup, and a rejected Host probe goes directly to
+copies.
 
 The exchange kernel makes every warp an independent mailbox lane with its own 64-byte release line
 and epoch per slot: a warp loads all of its vectors before storing any, releases once after
@@ -247,20 +279,37 @@ every load in flight, lane-contiguous (512 bytes per warp access), then combines
 it published. No warp waits on another, so the peer starts reading a warp's chunk while later
 chunks are still being written, and the kernel needs no co-residency of its blocks.
 
+**Memory-model reliance (device storage).** With the mailbox in peer VRAM
+(`MailboxStorage::Device`), the flag protocol is expressed in raw PTX (`st.release.sys` /
+`ld.acquire.sys`) rather than libcu++ atomics: libcu++'s documented system-scope atomicity for GPU
+memory accessed by two GPUs requires `cudaDevP2PAttrNativeAtomicSupported == 1`, and the qualified
+device-mailbox pair reports 0. The ordering instead rests on the PTX memory model's `.sys`
+release/acquire guarantee (`peer_exchange.cuh` cites the ISA sections): `.sys` scope spans both
+devices, the aligned u32 flag accesses are morally strong and single-copy atomic with no
+read-modify-write (so no native peer atomic is needed), the warp barriers make the release/acquire
+cumulative over the other lanes' payload stores/reads, and the `.cv` payload hint supplies no
+ordering. This reliance is outside libcu++'s documented multi-GPU guarantee and is validated
+empirically by the startup probe (§4.4) and the op-level allreduce suite (`test_allreduce*.cpp`,
+`--mailbox-matrix`). The startup log records the pair's value (`native atomics 0/1`).
+
 The `ProgramImpl` constructor ([`program_impl.cpp`](../../src/models/qwen3_5/program/program_impl.cpp))
 (`construct_tensor_parallel`, `program/tp2/program_impl_tp2.cpp`) sizes the ordinary slot for
-the widest single-request exchange, `hidden × (K+1)` BF16 (10 KiB for ordinary decode, 40 KiB for
-MTP3, 80 KiB for DFlash2 K=7 at hidden 5120), and adds **wide slots** for a full batch,
-`hidden × (K+1) × C` (C = `--max-concurrency`; 160 KiB for MTP3 and 320 KiB for DFlash2 K=7 at
-C=4), in a pinned slab of their own: an exchange takes an ordinary slot when it fits and a wide one
+the widest single-request exchange, `hidden × (K+1)` elements (10 KiB for ordinary decode, 40 KiB
+for MTP3, 80 KiB for DFlash2 K=7 at hidden 5120): BF16 for the dense families, FP32 for Qwen4Exp,
+whose MoE partials exchange through `allreduce_sum_f32` (§13). It adds **wide slots** for a full
+batch, `hidden × (K+1) × C` (C = `--max-concurrency`; 160 KiB for MTP3 and 320 KiB for DFlash2 K=7
+at C=4), in a slab of their own: an exchange takes an ordinary slot when it fits and a wide one
 otherwise, each set with its own round robin, flags and epochs. Every all-reduce of every captured
 round then fits; eager calls (every prefill and warmup) keep the staged path. The wide slots live
 apart because one-request exchanges run slower from a large slab: 80 KiB exchanges in 320 KiB slots
 cost ~2 µs more each in the engine (+1.7 % per DFlash2 K=7 round at one request, measured on
 two RTX 5070 Ti; the standalone probe does not show it), and with a slab of their own they run as
-before. The pinned memory is 4 × each slot per set plus one 64-byte flag line per KiB of slot
-(1.25 MiB of wide slots for DFlash2 K=7 at C=4, 640 KiB for MTP3). The startup log names the
-widest slot (`captured all-reduces: mailbox | slot 320 KiB`).
+before. With host storage the slab is pinned: 4 × each slot per set plus one 64-byte flag line per
+KiB of slot (1.25 MiB of wide slots for DFlash2 K=7 at C=4, 640 KiB for MTP3); with device storage
+each receiving GPU holds its inbox sets in VRAM (two slots per set, payload and flag lines, plus
+the local epochs) and the shared hang word is the only pinned allocation for the exchange slot sets
+(§4.7). The startup log names the storage and the widest slot
+(`captured all-reduces: mailbox | host mailbox | slot 320 KiB`).
 
 Two more transfers use the mailbox in a captured round, both one-sided for the data:
 
@@ -278,8 +327,9 @@ Two more transfers use the mailbox in a captured round, both one-sided for the d
   arrive are zeros. Rank 0 publishes nothing back, so something else must order its read before the
   lanes are written again. Any later exchange does: rank 1 leaves it on a flag that rank 0 released
   after the read. Only a gather with no exchange since the last one makes rank 1's stream wait on
-  `pull_done(0)`. The lanes are a pinned slab of their own, `V/2 × (K+1) × C` BF16, that the Program
-  reserves before the first capture (`PeerMailbox::reserve_gather`).
+  `pull_done(0)`. The lanes are a pinned slab of their own, `V/2 × (K+1) × C` BF16, that the
+  Program reserves before the first capture (`PeerMailbox::reserve_gather`), with rank-local device
+  epoch words separate from the exchange slot sets.
 
 An exchange goes through address translations that the hardware keeps for about a hundred pages, so
 the size of a slab decides the pages it needs. Median round times on two RTX 5070 Ti, by server start:
@@ -362,15 +412,36 @@ staging at stock clocks (chunk 2048).
 ### 4.4 Startup probe
 
 Right after creating the mailbox, before any decode graph is captured,
-`ProgramImpl::probe_peer_mailbox` captures a two-device graph holding one 4 KiB `allreduce_sum` on
-scratch buffers, checks that the capture selected the mailbox (the call took a mailbox slot:
-`PeerMailbox::captured_exchanges()` advanced by one), launches it once and times the round trip.
-If the hang word is set, the mailbox was not selected, or the round trip exceeds 50 ms
-(`kMaxRoundTripMs`), the probe detaches and destroys the mailbox, records the reason, and the
-transport becomes `copies`. `NINFER_TP_MAILBOX_PROBE=off` skips the probe; `=fail`
-makes only rank 0 enqueue its half, so the poller must give up, which exercises the real fallback.
-The probe proves one exchange shape only; a mailbox that passes it and hangs later is handled by
-§4.5 during startup and by §4.5.1 after it.
+`ProgramImpl::probe_peer_mailbox` captures one two-device graph holding a 4 KiB BF16
+`allreduce_sum`, a 4 KiB FP32 `allreduce_sum_f32` and, when the mailbox carries wide slots, a
+wide-slot `allreduce_sum` on scratch buffers. It checks that the capture selected the mailbox
+(each call took a slot: `PeerMailbox::captured_exchanges()` advanced by the exchange count), then
+replays the graph several times. Each replay re-uploads the in-place operands (the exchange sums
+in place) but never resets the mailbox, so the replays advance every lane's epoch and reuse both
+slots; a memset queued on rank 1 before its exchanges skews the ranks so rank 0's poller must wait
+for a late peer. It verifies the exact sum after every replay and times the round trips. It also
+records the pair's `cudaDevP2PAttrNativeAtomicSupported` (both directions) for the startup log. If
+the hang word is set, the mailbox was not selected, a sum is wrong, or a round trip exceeds 50 ms
+(`kMaxRoundTripMs`), the probe detaches and destroys the mailbox, records a reason naming the
+storage, and returns false. For a Host-first configuration the transport then becomes `copies`;
+for a Device-first configuration `start_peer_mailbox` tries an ordinary Host mailbox with the same
+slot and gather sizes under the normal Host probe policy, and only if that replacement also fails
+recoverably does the transport stay on `copies` with both causes recorded. A Host-first
+setup/allocation error still aborts startup; only a Device-first failure falls back to Host. A
+mailbox that was too slow or rejected on the Device and then failed on Host likewise leaves the
+copies. `NINFER_TP_MAILBOX_PROBE=off` skips the probe (Host storage only; the Device always
+probes); `=fail` makes only rank 0 enqueue its half in every probe, so the poller must give up,
+which exercises the real fallback (on a Device-first pair, Device then Host); `=fail-device` does
+so only for the Device probe, exercising the Device → Host startup fallback while the Host probe
+still runs normally. The wide-slot exchange runs only when wide slots exist
+(`--max-concurrency` > 1); the op-level suite (`test_allreduce*.cpp`, `--mailbox-matrix`) is the
+thorough wide-slot qualification gate. The P2P-attribute queries are diagnostic: a handled
+non-fatal error is cleared immediately (so a later launch cannot observe it) and leaves
+`native_atomic_supported` at `-1`; a fatal execution error stops startup. On a recoverable mailbox
+setup failure `start_peer_mailbox` synchronizes both ranks before continuing to Host or copies; a
+failed synchronization or fatal CUDA error stops startup/recovery and reports the original setup
+cause with its CUDA status. A mailbox that passes the probe and hangs later is handled
+by §4.5 during startup and by §4.5.1 after it.
 
 ### 4.5 Step-down in `prepare_graphs`
 
@@ -382,9 +453,16 @@ mailbox's addresses, and then takes one step down. The loop then captures everyt
 
 | Step | Transport string (`LoadSummary::tp_transport`) | Entered when |
 |---|---|---|
-| 1 | `mailbox` | the probe passed (or was skipped) |
-| 2 | `mailbox, MTP draft on copies` or `mailbox, DFlash2 draft on copies` | `--spec mtp` or `--spec dflash2`: a first launch hung at step 1 |
-| 3 | `copies` | a first launch hung at step 2, or at step 1 without speculative decoding; also `--no-tp-mailbox`, `--no-cuda-graph`, or a failed probe |
+| 1 | `mailbox` (host or device storage) | the selected storage passed its probe (or the Host probe was skipped); a Device setup error or Device probe rejection tries Host at startup with the same slot and gather sizes and the normal Host probe policy |
+| 2 | `mailbox, MTP draft on copies` or `mailbox, DFlash2 draft on copies` | `--spec mtp` or `--spec dflash2`: a first launch hung on a full mailbox (Device or Host); a fresh Host mailbox without a gather slab |
+| 3 | `copies` | a first launch hung at step 2, at a Host ordinary step 1, or on the fresh Host replacement after a Device ordinary hang; also `--no-tp-mailbox`, `--no-cuda-graph`, a Host-first probe rejection, or a failed Host replacement |
+
+On a Mailbox timeout, a Device ordinary mailbox steps down to a fresh full Host mailbox (same slot
+and gather sizes, retaining its gather slab), and the next hang goes to `copies`; a Device
+speculative mailbox steps directly to Step 2 (fresh Host, draft phase on copies, no gather slab),
+then to `copies` on another hang. A Host-first configuration keeps its sequence: an ordinary Host
+mailbox goes directly to `copies`, while a speculative Host mailbox goes through Step 2 first. Each
+reason names the storage that timed out (`device mailbox` or `host mailbox`).
 
 Step 2 creates a **new** mailbox and sets `TpExecution::staged_draft_collectives`. The MTP or DFlash2
 round then opens a `PeerEvents::StagedScope` around its draft phase, so the verification's all-reduces
@@ -417,14 +495,26 @@ with a link-time wrapper around `PeerMailbox::hang_reported()` (no production ho
 
 ### 4.6 Reporting and the standalone probe
 
-`Program::tp_transport()` returns a `TpTransportStatus`, which `construct_model` copies into
-`LoadSummary::tp_transport`, `tp_mailbox_probe_ms` and `tp_mailbox_fallback` (reasons joined by
-`"; then "`; [`types.h`](../../include/ninfer/types.h)). At tp 2 the startup log emits one
-`tensor parallel | p2p …` status line: `p2p on`, `p2p off (disabled by configuration; host-staged
-copies)` when configuration disabled it, or `p2p off (host-staged copies)` when the driver denies
-peer access or cannot map it; it is derived from `LoadSummary::{peer_access,peer_access_disabled}`
-and is always absent at tp 1 (`startup_log.cpp`). `ninfer-serve` also logs a `captured all-reduces:
-… | mailbox probe X ms` line, and a warning whenever the mailbox was dropped or narrowed
+Every family reports its startup mailbox storage in `LoadSummary::tp_mailbox_storage`: `"device"`
+for Qwen's peer-VRAM mailbox, `"host"` for the pinned-host mailbox, and empty when the captured
+all-reduces run on copies or at tp 1. Glimmer and Inkling return their startup status from
+`Program::tp_transport()`. A Mistral Program copies worker-mutated state from `tp_transport()`, so
+a direct read must be ordered with worker changes (not concurrent with them); its worker
+transitions keep `"host"` on a replacement host mailbox and clear it when dropping to copies.
+`Engine::load_summary()` does not refresh those families.
+
+For Qwen, `Program::tp_transport()` returns a stable snapshot `TpTransportStatus` published
+atomically at startup and after every step-down, and `Engine::load_summary()` overlays it onto
+`LoadSummary::tp_transport`, `tp_mailbox_storage`, `tp_mailbox_probe_ms`,
+`tp_native_atomic_supported`, `tp_mailbox_fallback` and the slot fields (reasons joined by
+`"; then "`; [`types.h`](../../include/ninfer/types.h)); Qwen alone refreshes the live fields while
+serving. At tp 2 the startup log emits one `tensor parallel | p2p …` status line: `p2p on`,
+`p2p off (disabled by configuration; host-staged copies)` when configuration disabled it, or
+`p2p off (host-staged copies)` when the driver denies peer access or cannot map it; it is derived
+from `LoadSummary::{peer_access,peer_access_disabled}` and is always absent at tp 1
+(`startup_log.cpp`). `ninfer-serve` also logs a `captured all-reduces: … | host mailbox | slot N
+KiB | native atomics 0/1 | mailbox probe X ms` line, and a warning whenever the mailbox was
+dropped or narrowed
 ([`operational_log.cpp`](../../src/serve/operational_log.cpp)); the timeout error names the
 transport and the probe time. [`tools/tp2/mailbox_probe.cu`](../../tools/tp2/mailbox_probe.cu) runs
 the same check without the engine or a model (nvcc and the CUDA runtime only; it includes the

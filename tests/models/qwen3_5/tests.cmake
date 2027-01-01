@@ -162,7 +162,7 @@ set_tests_properties(
 # NINFER_TEST_QWEN4_ARTIFACT or without two devices.
 ninfer_add_test(ninfer_qwen4_tp2_moe_abandon_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_qwen4_tp2_moe_abandon.cpp"
-  LIBRARIES ninfer_engine ninfer_core CUDA::cudart
+  LIBRARIES ninfer_engine ninfer_core ninfer_model_loading CUDA::cudart
   WRAP _ZN6ninfer3ops21moe_accumulate_sharedERKNS_6TensorES3_RS1_P11CUstream_st
        _ZN6ninfer3ops12HostExchange13begin_sum_f32ERKSt5arrayINS_6TensorELm2EES6_PS5_NS1_7PayloadERKNS_16ExecutionContextE
        _ZN6ninfer3ops12HostExchange14finish_sum_f32Ev
@@ -201,6 +201,11 @@ add_test(NAME ninfer_qwen4_tp2_xdump_witness_pinned_fp16_test
 add_test(NAME ninfer_qwen4_tp2_xdump_witness_pinned_int8_test
   COMMAND ninfer_qwen4_tp2_moe_abandon_test --xdump-witness pinned int8)
 
+# A standalone Qwen4 Program whose ExecutionContext::peer_access is unset resolves peer access
+# once, publishes it on the context, and selects the DirectColumns eager route on a P2P pair.
+add_test(NAME ninfer_qwen4_tp2_standalone_peer_access_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --standalone-peer-access)
+
 set_tests_properties(
   ninfer_qwen4_tp2_moe_abandon_test
   ninfer_qwen4_tp2_payload_isolation_test
@@ -215,6 +220,7 @@ set_tests_properties(
   ninfer_qwen4_tp2_xdump_witness_direct_int8_test
   ninfer_qwen4_tp2_xdump_witness_pinned_fp16_test
   ninfer_qwen4_tp2_xdump_witness_pinned_int8_test
+  ninfer_qwen4_tp2_standalone_peer_access_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # A request whose Main KV pages are taken between its admission and its reservation (an
@@ -270,6 +276,7 @@ if(NINFER_TEST_QWEN4_ARTIFACT)
     ninfer_qwen4_tp2_xdump_witness_direct_int8_test
     ninfer_qwen4_tp2_xdump_witness_pinned_fp16_test
     ninfer_qwen4_tp2_xdump_witness_pinned_int8_test
+    ninfer_qwen4_tp2_standalone_peer_access_test
     ninfer_qwen4_mtp_engine_test ninfer_qwen_concurrency_ceiling_test
     ninfer_qwen3_5_kv_pool_full_test PROPERTIES
     ENVIRONMENT "NINFER_TEST_QWEN4_ARTIFACT=${NINFER_TEST_QWEN4_ARTIFACT}")

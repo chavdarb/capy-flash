@@ -24,8 +24,11 @@
 // CAPTURED MAILBOX. A PeerEvents instance may carry a PeerMailbox (PeerEvents::attach_mailbox,
 // ops/peer_mailbox.h). An allreduce_sum call recorded while BOTH ranks' streams belong to one
 // capture, whose payload is whole aligned 16-byte vectors within one mailbox slot, then becomes
-// one exchange kernel per device that publishes through pinned host memory instead of the staged
-// choreography below; its result is bit-identical. Every other call keeps the staged path.
+// one exchange kernel per device instead of the staged choreography below; its result is
+// bit-identical. The inbox the exchange publishes into lives in pinned host memory
+// (MailboxStorage::Host) or in the receiving GPU's VRAM (MailboxStorage::Device, the qualified
+// Qwen4-35B-A3B shape on a pair with bidirectional peer access); the exchange protocol and its
+// arithmetic are storage-agnostic. Every other call keeps the staged path.
 //
 // ORDERING. Every transfer is a PULL: rank r reads the peer's source into storage that rank r
 // alone owns, on rank r's own stream. Nothing a rank owns is ever written by the peer's stream, so

@@ -582,10 +582,19 @@ struct TpTransportStatus {
     // "mailbox", "mailbox, MTP draft on copies", "mailbox, DFlash2 draft on copies" or "copies";
     // empty at tp 1.
     std::string transport;
+    // "device" for the peer-VRAM GPU mailbox, "host" for the pinned-host mailbox; empty when no
+    // mailbox is active.
+    std::string storage;
     double probe_ms = 0.0; // startup probe round trip; 0 when no probe ran
-    std::string fallback;  // why the mailbox was dropped or narrowed; empty otherwise
-    // The mailbox's slot, the widest captured all-reduce it carries (hidden x (K+1) x C BF16); 0
-    // when the captured all-reduces run on the copies.
+    // cudaDevP2PAttrNativeAtomicSupported of the device pair, queried in both directions by the
+    // startup probe: 1 only when both report native atomics, 0 when either does not, -1 when not
+    // queried or either direction's query failed. The device mailbox's cross-device flag ordering
+    // relies on the PTX .sys release/acquire guarantee, which holds even at 0
+    // (peer_exchange.cuh); libcu++'s documented multi-GPU atomicity would require 1.
+    int native_atomic_supported = -1;
+    std::string fallback; // why the mailbox was dropped or narrowed; empty otherwise
+    // The mailbox's slot, the widest captured all-reduce it carries (hidden x (K+1) x C, FP32 for
+    // Qwen4 and BF16 for the other families); 0 when the captured all-reduces run on the copies.
     std::size_t slot_bytes = 0;
     // Under MTP or DFlash2 with the optimized proposal head: "split by vocabulary" or "rank 0" (a
     // head that does not split); empty otherwise.
@@ -806,7 +815,11 @@ public:
     [[nodiscard]] ExpertCacheRuntimeStats expert_cache_stats() const noexcept;
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept;
-    [[nodiscard]] const TpTransportStatus& tp_transport() const noexcept;
+    // The transport the captured tp 2 all-reduces use. Qwen publishes a stable snapshot atomically
+    // at startup and after every step-down (recover_peer_transport), safe to read while serving;
+    // Glimmer and Inkling return their startup status. A Mistral Program copies worker-mutated
+    // state, so its read must be ordered with worker changes (not concurrent with them).
+    [[nodiscard]] TpTransportStatus tp_transport() const noexcept;
     // EngineOptions::masked_scripts: uploads the allowed-token words (Frontend::script_token_mask,
     // ceil(V/32) words) once, before the first request. From then on every sampled position of
     // every request draws only allowed tokens; a structured-output mask is intersected with them.
@@ -815,16 +828,16 @@ public:
     // The vocabulary's digit tokens, once before the first request: with them prompt lookup also
     // proposes the next rows of a table or list whose numbers count on (core/series_drafter.h).
     void install_number_tokens(::ninfer::spec::NumberTokens numbers);
-    // A captured tensor-parallel exchange timed out (the pinned-host mailbox's sticky hang word;
-    // under WSL2 an exchange occasionally hangs while serving). The work in flight
-    // diverged between the ranks, but the poller gave up after a bounded spin, so both devices
-    // are idle and usable.
+    // A captured tensor-parallel exchange timed out (the mailbox's sticky hang word; under WSL2
+    // an exchange occasionally hangs while serving). The work in flight diverged between the
+    // ranks, but the poller gave up after a bounded spin, so both devices are idle and usable.
     [[nodiscard]] bool peer_exchange_timed_out() const noexcept;
     // After such a timeout, once fail_all_cleanup() has left no request, context transaction or
     // retained context: steps the transport down once, as a hang in a graph's first launch does
-    // at startup (mailbox, then the draft phase on the staged copies, then the copies
-    // everywhere), and captures the CUDA Graphs again. Returns the transport now in use; throws
-    // when the graphs cannot be captured again.
+    // at startup (a device mailbox may step to fresh pinned-host storage first; speculative
+    // decoding moves its draft phase to the staged copies before the copies everywhere), and
+    // captures the CUDA Graphs again. Returns the transport now in use; throws when the graphs
+    // cannot be captured again.
     std::string recover_peer_transport();
 
 private:

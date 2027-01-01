@@ -70,8 +70,8 @@ int run_program(const std::filesystem::path& artifact, const std::filesystem::pa
     const auto status = program->tp_transport();
     require(status.eager_transport == (direct ? kDirectEager : kHostEager) &&
                 status.prefill_overlap == (direct ? kDirectOverlap : kHostOverlap) &&
-                status.transport == "mailbox" && status.slot_bytes > 0,
-            "unexpected Program transports");
+                status.transport == "mailbox" && status.storage == "host" && status.slot_bytes > 0,
+            "unexpected Program transports: " + status.transport + " / " + status.storage);
     ResolvedSamplingParameters sampling;
     sampling.temperature = 0.8F;
     sampling.seed        = 7;
@@ -211,9 +211,10 @@ int run_engine(const std::filesystem::path& artifact, const std::filesystem::pat
     require(status.peer_access == direct && status.peer_access_disabled != direct &&
                 status.tp_eager_transport == (direct ? kDirectEager : kHostEager) &&
                 status.tp_prefill_overlap == (direct ? kDirectOverlap : kHostOverlap) &&
-                status.tp_transport == "mailbox",
+                status.tp_transport == "mailbox" && status.tp_mailbox_storage == "host",
             "unexpected Engine transports: " + status.tp_eager_transport + ", " +
-                status.tp_prefill_overlap + ", " + status.tp_transport);
+                status.tp_prefill_overlap + ", " + status.tp_transport + " / " +
+                status.tp_mailbox_storage);
     std::ofstream dump(out / "engine-results");
     if (batch) {
         auto first  = engine.submit(engine.prepare_tokens(prompt_ids(2560)), request(false));

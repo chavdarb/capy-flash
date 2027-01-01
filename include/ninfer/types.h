@@ -578,10 +578,10 @@ struct EngineOptions {
     // patches of one prompt at the ceiling must fit `media_live_bytes`. Requires `enable_vision`.
     std::optional<std::uint32_t> max_prompt_vision_tokens;
     bool use_cuda_graph = true;
-    // At tp 2 with CUDA Graphs, the captured decode all-reduces exchange through pinned host
-    // memory (ops::PeerMailbox) instead of event-ordered cross-device copies, with or without
-    // peer access; false keeps the copies. Both transports produce identical results. Unused at
-    // tp 1.
+    // At tp 2 with CUDA Graphs, captured decode all-reduces use ops::PeerMailbox: pinned host
+    // memory without peer access, and qualified Qwen4-35B-A3B pairs use a peer-VRAM GPU inbox
+    // when bidirectional peer access was enabled. false keeps the copies. Both transports
+    // produce identical results. Unused at tp 1.
     bool tp_mailbox = true;
     // Direct peer-to-peer access between the ranks at tp 2. Unset or true uses automatic
     // driver-gated detection (never forces it when the driver reports it unsupported); false skips
@@ -1861,18 +1861,31 @@ struct LoadSummary {
     // false at tp 1; never derived from !peer_access.
     bool peer_access_disabled = false;
     // tp 2 with CUDA Graphs: the transport of the captured all-reduces once startup is done.
-    // "mailbox" (the pinned-host mailbox passed its startup probe), "mailbox, MTP draft on copies"
-    // (a full MTP round hung in its first launch), "copies"
-    // (cross-device copies: --no-tp-mailbox, no CUDA Graphs, the probe failed, or a round hung
-    // with the draft phase on copies too), empty at tp 1.
+    // "mailbox" (the host or peer-VRAM mailbox is active), "mailbox, MTP draft on copies" or
+    // "mailbox, DFlash2 draft on copies" (a speculative step-down moved the draft phase to the
+    // copies), "copies" (cross-device copies: --no-tp-mailbox, an unqualified model or pair, no
+    // CUDA Graphs, no usable mailbox after startup fallback, or a step-down past the mailbox),
+    // empty at tp 1. Engine::load_summary() reports the startup transport for every family; only
+    // Qwen overlays live transport fields on every call, so only Qwen observes a step-down while
+    // serving (tensor-parallel.md §4.6).
     std::string tp_transport;
+    // The mailbox storage while the startup mailbox is active: "device" (peer VRAM) or "host"
+    // (pinned host); empty when none. Families report this at startup; only Qwen refreshes it
+    // after a step-down while serving.
+    std::string tp_mailbox_storage;
     // Round trip of the startup probe exchange in milliseconds; 0 when no probe ran.
     double tp_mailbox_probe_ms = 0.0;
-    // Why the mailbox was dropped or narrowed (the probe "timed out" or "took N ms", or an exchange
-    // timed out in a graph's first launch; steps joined by "; then "); empty otherwise.
+    // tp 2: cudaDevP2PAttrNativeAtomicSupported of the device pair (both directions), 1 or 0; -1
+    // when not queried or either direction's query failed. The device mailbox orders its flags
+    // with the PTX .sys release/acquire guarantee, which does not require native peer atomics
+    // (TpTransportStatus::native_atomic_supported).
+    int tp_native_atomic_supported = -1;
+    // Why the mailbox was dropped, narrowed or replaced (the probe "timed out", "took N ms" or
+    // another rejection, a setup failure, or an exchange timeout in a graph's first launch or
+    // while serving, with the failed storage named; steps joined by "; then "); empty otherwise.
     std::string tp_mailbox_fallback;
     // The mailbox's slot bytes while tp_transport names the mailbox: the widest captured all-reduce
-    // it carries (hidden x (K+1) x max_concurrency BF16); 0 otherwise.
+    // it carries (hidden x (K+1) x max_concurrency, FP32 for Qwen4); 0 otherwise.
     std::size_t tp_mailbox_slot_bytes = 0;
     // tp 2 MTP or DFlash2 with the optimized proposal head: where it proposes, "split by
     // vocabulary" (both ranks) or "rank 0" (a head that does not split); empty otherwise.

@@ -105,7 +105,9 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const noexcept override;
     void reset_memory_peaks() noexcept override;
 
-    [[nodiscard]] const TpTransportStatus& tp_transport() const noexcept override {
+    // Copies worker-mutated state: read it ordered with worker changes (not concurrently while the
+    // worker may step the transport down). Engine::load_summary() does not refresh this family.
+    [[nodiscard]] TpTransportStatus tp_transport() const noexcept override {
         return tp_transport_status;
     }
 

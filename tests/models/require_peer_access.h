@@ -26,7 +26,7 @@ inline int require_direct_peer_access(ExecutionContext& execution) {
     if (execution.tp != 2) {
         throw std::logic_error("requiring peer access needs a tp 2 ExecutionContext");
     }
-    if (!execution.peer_access) {
+    if (!execution.peer_access.value_or(false)) {
         std::cout << "SKIP: direct peer access unavailable\n";
         return 77;
     }

@@ -59,9 +59,10 @@ struct DeviceContext {
 struct ExecutionContext {
     std::array<std::optional<DeviceContext>, 2> dev;
     int tp = 1;
-    // Effective direct peer access for tp 2, published once at startup or by a test driver.
-    // False until set and always false at tp 1.
-    bool peer_access = false;
+    // Engine's result for this pair. Standalone Programs may initialize access themselves.
+    std::optional<bool> peer_access;
+    // The user's mailbox choice before the Engine applies any transport selection.
+    std::optional<bool> tp_mailbox_requested;
 
     // device_ids.size() must be 1 or 2 and becomes tp. Every id is validated to exist by
     // DeviceContext's own constructor; when two ids are given they must additionally share the

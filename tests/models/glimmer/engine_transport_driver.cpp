@@ -348,20 +348,22 @@ int run(const Options& options) {
                                              : (!load.peer_access && load.peer_access_disabled);
     if (!peer_ok || load.tp_eager_transport != expected_eager ||
         load.tp_prefill_overlap != expected_prefill || load.tp_transport != "mailbox" ||
-        !load.tp_mailbox_fallback.empty()) {
+        load.tp_mailbox_storage != "host" || !load.tp_mailbox_fallback.empty()) {
         std::cerr << "FAIL: requested " << (options.require_p2p ? "direct" : "host")
                   << " arm, got peer_access=" << load.peer_access
                   << " peer_access_disabled=" << load.peer_access_disabled << " eager='"
                   << load.tp_eager_transport << "' prefill='" << load.tp_prefill_overlap
-                  << "' transport='" << load.tp_transport << "' mailbox_fallback='"
-                  << load.tp_mailbox_fallback << "'\n";
+                  << "' transport='" << load.tp_transport << "' storage='"
+                  << load.tp_mailbox_storage << "' mailbox_fallback='" << load.tp_mailbox_fallback
+                  << "'\n";
         return 1;
     }
     std::cout << "transport arm=" << (options.require_p2p ? "require-p2p" : "no-tp-p2p")
               << " peer_access=" << load.peer_access
               << " peer_access_disabled=" << load.peer_access_disabled << " eager='"
               << load.tp_eager_transport << "' prefill='" << load.tp_prefill_overlap
-              << "' transport='" << load.tp_transport << "'\n";
+              << "' transport='" << load.tp_transport << "' storage='" << load.tp_mailbox_storage
+              << "'\n";
 
     PromptGeometry geometry;
     PreparedPrompt prepared = [&] {

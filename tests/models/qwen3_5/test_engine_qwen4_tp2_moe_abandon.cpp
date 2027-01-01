@@ -21,11 +21,21 @@
 // checks that a stored prefix is reusable only with the same resolved codec. --sliced-mixer ROUTE
 // PAYLOAD witnesses the production sliced MixerTail trace on the verified four-layer fn4 fixture.
 // --xdump-witness ROUTE PAYLOAD runs eager prefill with isolated TFDUMP/XDUMP directories and
-// asserts the emitted MoE/mixer rank partials while the packed exchange still finishes. Modes that
-// select the direct route skip (77) when the pair cannot establish direct peer access.
+// asserts the emitted MoE/mixer rank partials while the packed exchange still finishes.
+// --standalone-peer-access constructs a tp 2 Program directly with an unset
+// ExecutionContext::peer_access and asserts it resolves and publishes peer access and selects the
+// DirectColumns eager route. Modes that select the direct route skip (77) when the pair cannot
+// establish direct peer access.
+#include "artifact/reader.h"
+#include "models/load_options.h"
+#include "models/qwen3_5/execution/parameters.h"
+#include "models/qwen3_5/load.h"
+#include "models/qwen3_5/program/program.h"
+#include "models/qwen3_5/program/program_impl.h"
 #include "models/require_peer_access.h"
 #include "ninfer/engine.h"
 #include "ninfer/ops/allreduce.h"
+#include "runtime/engine/engine_options.h"
 
 #include <cuda_runtime.h>
 
@@ -312,6 +322,48 @@ ninfer::EngineOptions base_engine_options(const char* artifact) {
     options.devices                = {0, 1};
     options.elastic_kv.enabled     = false;
     return options;
+}
+
+// A standalone Qwen4 Program with an unset ExecutionContext::peer_access must resolve the
+// direct-column eager route on a P2P pair, publish the result on the context, and not throw.
+int run_standalone_program_peer_access(const char* artifact) {
+    int failures = 0;
+    try {
+        ninfer::ExecutionContext execution({0, 1});
+        failures += check(!execution.peer_access.has_value(),
+                          "standalone peer access: ExecutionContext starts with peer_access set");
+        const ninfer::EngineOptions options =
+            ninfer::runtime::normalize_engine_options(base_engine_options(artifact));
+        std::unique_ptr<ninfer::models::qwen3_5::Model> model;
+        {
+            ninfer::artifact::Reader reader(artifact);
+            auto plan =
+                ninfer::models::qwen3_5::plan_load(reader, ninfer::models::load_options(options));
+            model = ninfer::models::qwen3_5::materialize_model(std::move(plan), execution);
+        }
+        const ninfer::models::qwen3_5::execution::Parameters parameters(*model, 0);
+        const ninfer::models::qwen3_5::execution::Parameters peer_parameters(*model, 1);
+        auto planner = ninfer::models::qwen3_5::make_sequence_planner(parameters, peer_parameters,
+                                                                      execution.primary(), options);
+        const auto pages = planner.capacity_curve().minimum_main_page_groups;
+        auto sequence    = std::move(planner).finalize(pages);
+        ninfer::models::qwen3_5::detail::ProgramImpl program(
+            parameters, *sequence.impl_, execution.primary(), {}, &execution, &peer_parameters);
+        failures += check(execution.peer_access.has_value() && *execution.peer_access,
+                          "standalone Qwen4 Program did not store peer_access = true");
+        failures +=
+            check(program.host_exchange.has_value() && program.host_exchange->direct_columns(),
+                  "standalone Qwen4 Program did not select the DirectColumns eager route");
+        const auto status = program.tp_transport();
+        failures += check(status.eager_transport == "direct peer copies | prefill payload: fp16",
+                          "standalone Qwen4 Program eager route '" + status.eager_transport +
+                              "' is not direct FP16");
+    } catch (const std::exception& error) {
+        std::cerr << "standalone peer access error: " << error.what() << '\n';
+        return 1;
+    }
+    if (failures == 0) { std::cout << "OK qwen4 tp2 standalone peer access\n"; }
+    return failures;
 }
 
 // 160 tokens: one full 128-column prompt chunk and a 32-column one.
@@ -1005,14 +1057,15 @@ int main(int argc, char** argv) {
         PayloadIsolation,
         DiskPayloadCache,
         SlicedMixer,
-        XdumpWitness
+        XdumpWitness,
+        StandalonePeerAccess
     };
     const auto usage = [&] {
         std::cerr
             << "usage: " << argv[0]
             << " [--direct-fp16 | --direct-int8 | --payload-isolation | --disk-payload-cache | "
                "--sliced-mixer <pinned|direct> <fp16|int8> | "
-               "--xdump-witness <pinned|direct> <fp16|int8>]\n";
+               "--xdump-witness <pinned|direct> <fp16|int8> | --standalone-peer-access]\n";
         return 2;
     };
     Mode mode = Mode::Default;
@@ -1028,6 +1081,8 @@ int main(int argc, char** argv) {
             mode = Mode::PayloadIsolation;
         } else if (arg == "--disk-payload-cache") {
             mode = Mode::DiskPayloadCache;
+        } else if (arg == "--standalone-peer-access") {
+            mode = Mode::StandalonePeerAccess;
         } else if (arg == "--sliced-mixer" || arg == "--xdump-witness") {
             if (i + 2 >= argc) { return usage(); }
             route_arg   = argv[++i];
@@ -1056,6 +1111,7 @@ int main(int argc, char** argv) {
     }
     const bool direct_mode =
         mode == Mode::DirectFp16 || mode == Mode::DirectInt8 ||
+        mode == Mode::StandalonePeerAccess ||
         ((mode == Mode::SlicedMixer || mode == Mode::XdumpWitness) && route_arg == "direct");
     if (direct_mode) {
         try {
@@ -1106,6 +1162,9 @@ int main(int argc, char** argv) {
         if (failures == 0) {
             std::cout << "OK qwen4 tp2 xdump witness " << route_arg << " " << payload_arg << '\n';
         }
+        break;
+    case Mode::StandalonePeerAccess:
+        failures = run_standalone_program_peer_access(artifact);
         break;
     }
     return failures != 0 ? 1 : 0;

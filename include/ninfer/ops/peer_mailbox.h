@@ -1,8 +1,8 @@
 #pragma once
 
-// ninfer::ops - pinned-host mailbox transport for the two-device TP2 collectives.
+// ninfer::ops - host or device mailbox transport for the two-device TP2 collectives.
 //
-// A PeerMailbox owns the pinned host memory and the per-device words the mailbox exchange (see
+// A PeerMailbox owns the slots and the per-device words the mailbox exchange (see
 // src/ops/kernel/peer_exchange.cuh) runs on. Attached to a PeerEvents instance
 // (PeerEvents::attach_mailbox), it becomes the transport of that stream pair's CAPTURED
 // allreduce_sum calls whose payload fits a slot: one exchange kernel per device instead of the
@@ -20,7 +20,7 @@
 // leak nothing. The only preconditions are those of every captured decode graph: its launches
 // are issued on one stream, and every launch executes each captured exchange on both devices.
 //
-// WIDE SLOTS. A mailbox can carry a second set of slots, wider, in a pinned allocation of its own
+// WIDE SLOTS. A mailbox can carry a second set of slots, wider, in separate allocations
 // (`wide_slot_bytes`): an exchange that fits the ordinary slot takes an ordinary one, a wider one a
 // wide slot, each set with its own round robin, flags and epochs (the SLOT REUSE argument holds per
 // set: its consecutive exchanges alternate its two slots, and every exchange in between only adds
@@ -29,7 +29,7 @@
 // slots. Measured in the engine: 80 KiB exchanges from a 320 KiB-slot slab cost ~2 us more each
 // (+1.7 % per DFlash2 K=7 round at one request), which a slab of their own does not.
 //
-// PAGES. An exchange reads and writes its slab through address translations the hardware keeps for
+// HOST PAGES. An exchange accesses its slab through address translations the hardware keeps for
 // about a hundred pages. A slab of up to 384 KiB fits them on the driver's 4 KiB pages. A larger
 // one does not, unless its pages happen to be contiguous: from the 905 KB slab of Muse Glimmer's
 // rounds each exchange took ~7 us more in most server starts. Such slabs sit on 2 MiB pages
@@ -60,6 +60,8 @@
 
 namespace ninfer::ops {
 
+enum class MailboxStorage { Host, Device };
+
 // One byte range of device memory for an exchange to prefetch into L2 (PeerMailbox::
 // set_l2_prefetch).
 struct PeerL2Range {
@@ -76,15 +78,20 @@ struct PeerMessageRange {
 
 class PeerMailbox {
 public:
-    // Allocates the pinned host slab (`slots` payload slots of `slot_bytes`, rounded up to 256
-    // bytes, per rank; per slot and rank one 64-byte release line per warp lane; the hang word)
-    // and each device's epoch words, and loads the exchange kernels on both devices so that no
-    // capture has to. A `wide_slot_bytes` above `slot_bytes` adds the wide slots (WIDE SLOTS
-    // above) in a second slab laid out the same way, sharing the hang word. Throws
-    // std::invalid_argument for a context without two distinct devices, fewer than two slots or
-    // an empty slot, and std::runtime_error on allocation failure.
+    // Device requires the caller to have enabled peer access in both directions: when
+    // ExecutionContext::peer_access carries the Engine's enablement result it must be true (the
+    // ctor rejects a failed enablement); a standalone caller that enabled access itself leaves it
+    // unset and the capability/mapping checks apply. Each GPU owns the inbox its peer writes.
+    // Host keeps both inboxes in a shared pinned slab. Each inbox holds `slots` payloads of
+    // `slot_bytes` rounded up to 256 bytes and one 64-byte release line per warp lane per slot.
+    // Both modes pin the hang word, allocate local epoch words and load the exchange kernels on
+    // both devices so that no capture has to. A `wide_slot_bytes` above `slot_bytes` adds the
+    // wide slots (WIDE SLOTS above) in a second slab laid out the same way, sharing the hang
+    // word. Throws std::invalid_argument for a context without two distinct devices, fewer than
+    // two slots or an empty slot, and std::runtime_error on a rejected peer enablement or
+    // allocation failure.
     PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int slots = 2,
-                std::size_t wide_slot_bytes = 0);
+                std::size_t wide_slot_bytes = 0, MailboxStorage storage = MailboxStorage::Host);
     ~PeerMailbox();
 
     PeerMailbox(const PeerMailbox&)            = delete;
@@ -94,6 +101,15 @@ public:
 
     // True when this mailbox was created for `ec`'s device pair, in rank order.
     [[nodiscard]] bool serves(const ExecutionContext& ec) const noexcept;
+
+    [[nodiscard]] MailboxStorage storage() const noexcept { return storage_; }
+
+    // Per-rank exchange-slot device storage owned by this mailbox (device mode: both inbox sets;
+    // host mode: exchange epoch words only). Excludes the optional gather's rank-local device epoch
+    // words.
+    [[nodiscard]] std::size_t allocated_device_bytes() const noexcept {
+        return device_bytes_per_rank_;
+    }
 
     // The largest payload an ordinary slot carries.
     [[nodiscard]] std::size_t slot_bytes() const noexcept { return sets_[0].slot_bytes; }
@@ -214,13 +230,13 @@ public:
     void report_hang() noexcept;
 
 private:
-    // One set of slots: its pinned slab (payloads, then flag lines; the ordinary set's also holds
-    // the hang word) and each device's epoch words.
     struct SlotSet {
-        std::optional<PinnedHostBuffer> slab; // mapped
+        std::optional<PinnedHostBuffer> slab; // Device mode pins only the ordinary set's hang word.
+        // Indexed by publisher. In Device mode these point into device_base[1 - publisher].
         std::uint8_t* payload[2] = {nullptr, nullptr};
         std::uint32_t* flags[2]  = {nullptr, nullptr}; // [slot][lane * kPeerFlagStride]
-        // [slot][lane] epochs.
+        // Indexed by owner. Local [slot][lane] epochs follow the optional inbox.
+        void* device_base[2]           = {nullptr, nullptr};
         std::uint32_t* device_words[2] = {nullptr, nullptr};
         std::size_t slot_bytes         = 0;
         int lanes                      = 0; // pipelined warp lanes per slot (flag lines per slot)
@@ -248,11 +264,13 @@ private:
 
     SlotSet sets_[2]; // ordinary, wide (slot_bytes 0: absent)
     GatherLanes gather_;
-    std::uint32_t* hang_            = nullptr;
-    int slots_                      = 0;
-    int devices_[2]                 = {0, 0};
-    bool release_dependents_        = false;
-    std::size_t l2_prefetch_budget_ = 0;
+    MailboxStorage storage_;
+    std::size_t device_bytes_per_rank_ = 0;
+    std::uint32_t* hang_               = nullptr;
+    int slots_                         = 0;
+    int devices_[2]                    = {0, 0};
+    bool release_dependents_           = false;
+    std::size_t l2_prefetch_budget_    = 0;
 
     std::uint64_t captured_exchanges_ = 0; // take_capture_slot() calls
 

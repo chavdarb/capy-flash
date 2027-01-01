@@ -231,6 +231,7 @@ bool enable_peer_access(const ExecutionContext& ec) {
     if (forward == 0 || reverse == 0) { return false; }
 
     const CurrentDeviceGuard guard;
+    bool enabled_here[2]{};
     for (int rank = 0; rank < 2; ++rank) {
         CurrentDeviceGuard::set(pair[rank]);
         const cudaError_t status = cudaDeviceEnablePeerAccess(pair[1 - rank], 0);
@@ -243,22 +244,39 @@ bool enable_peer_access(const ExecutionContext& ec) {
         // #41: the driver may advertise peer access and still fail to map the peer's memory
         // (a VM whose GPUs expose a 256 MiB BAR1: cudaErrorMapBufferObjectFailed). Undo the
         // direction already enabled and use the staged path instead of aborting startup.
-        if (status == cudaErrorMapBufferObjectFailed || status == cudaErrorMemoryAllocation ||
-            status == cudaErrorTooManyPeers) {
+        if (status != cudaSuccess) {
             cudaGetLastError();
+            cudaError_t undo = cudaSuccess;
             for (int done = 0; done < rank; ++done) {
+                if (!enabled_here[done]) { continue; }
                 CurrentDeviceGuard::set(pair[done]);
-                (void)cudaDeviceDisablePeerAccess(pair[1 - done]);
-                cudaGetLastError();
+                const cudaError_t disable = cudaDeviceDisablePeerAccess(pair[1 - done]);
+                if (disable != cudaSuccess) {
+                    // A failed undo must not abort startup either; clear the sticky error and
+                    // report it in the fallback message below.
+                    cudaGetLastError();
+                    undo = disable;
+                }
+            }
+            if (status != cudaErrorMapBufferObjectFailed && status != cudaErrorMemoryAllocation &&
+                status != cudaErrorTooManyPeers && status != cudaErrorPeerAccessUnsupported &&
+                status != cudaErrorNotSupported) {
+                CUDA_CHECK(status);
+            }
+            char undo_note[256]{};
+            if (undo != cudaSuccess) {
+                std::snprintf(undo_note, sizeof undo_note,
+                              " undoing the enabled direction also failed (%s: %s);",
+                              cudaGetErrorName(undo), cudaGetErrorString(undo));
             }
             std::fprintf(stderr,
-                         "tensor parallel: peer access between devices %d and %d failed (%s); "
+                         "tensor parallel: peer access between devices %d and %d failed (%s);%s "
                          "using the host-staged path (p2p off). Under VFIO, grow the GPUs' BAR1 "
                          "on the host (see docs/serving.md)\n",
-                         pair[0], pair[1], cudaGetErrorString(status));
+                         pair[0], pair[1], cudaGetErrorString(status), undo_note);
             return false;
         }
-        CUDA_CHECK(status);
+        enabled_here[rank] = true;
     }
     return true;
 }
@@ -428,7 +446,7 @@ HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
     require_two_devices(ec, "HostExchange: requires an ExecutionContext with two distinct devices");
     require(chunk_bytes_ > 0 && chunk_bytes_ % 256 == 0,
             "HostExchange: chunk must be a multiple of 256 bytes");
-    require(route != Route::DirectColumns || ec.peer_access,
+    require(route != Route::DirectColumns || ec.peer_access.value_or(false),
             "HostExchange: DirectColumns requires effective peer access");
     bool lane_capacity = false;
     for (const std::size_t lane : capacity.lane_bytes) {
@@ -469,7 +487,7 @@ HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
         lanes_[i].capacity = capacity.lane_bytes[i];
     }
     const CurrentDeviceGuard guard;
-    receive_by_kernel_ = xin_kernel_enabled() && !ec.peer_access;
+    receive_by_kernel_ = xin_kernel_enabled() && !ec.peer_access.value_or(false);
     calls_by_kernel_   = read_by_kernel && receive_by_kernel_;
     for (int rank = 0; rank < 2; ++rank) {
         devices_[static_cast<std::size_t>(rank)] = ec.dev[rank]->device;

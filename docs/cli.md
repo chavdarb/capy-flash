@@ -211,7 +211,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized | `16384`; Inkling 2 `4096` |
 | `--max-prompt-vision-tokens N` | merged Vision tokens of all media in the prompt, at least `--max-vision-tokens` | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
-| `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus). Without it the mailbox is probed once at startup and dropped by itself when the probe times out or exceeds 50 ms (`NINFER_TP_MAILBOX_PROBE=off` skips the probe, `=fail` forces the fallback); an exchange that hangs in a decode graph's first launch moves the MTP draft phase, then everything, to the copies (`NINFER_TP_MAILBOX_FAULT=draft\|any` simulates the hang); with `--spec mtp --lm-head-draft` the optimized proposal head is split by vocabulary across the two GPUs | mailbox on, probed at startup |
+| `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus). Without it the mailbox is probed once at startup and dropped by itself when the probe times out or exceeds 50 ms (`NINFER_TP_MAILBOX_PROBE=off` skips the host probe, `=fail` fails every probe, `=fail-device` fails only the device probe); Qwen4-35B-A3B uses a peer-VRAM GPU mailbox only when bidirectional peer access was enabled, otherwise the pinned-host mailbox or copies as before. A device mailbox that fails setup or its startup probe is replaced by a pinned-host mailbox with the same slot and gather sizes under the normal host probe policy, then stays on copies with both causes recorded if that replacement also fails recoverably; a Host-first setup/allocation failure still stops startup, and a rejected Host probe goes to the copies. An exchange that hangs steps a device mailbox to a fresh full host mailbox (not speculative) or to host storage with the MTP/DFlash draft phase on copies (speculative) and then to the copies on another hang; a host mailbox moves the MTP/DFlash draft phase, then everything, to the copies (`NINFER_TP_MAILBOX_FAULT=draft\|any` simulates the hang); with `--spec mtp --lm-head-draft` the optimized proposal head is split by vocabulary across the two GPUs | automatic; pinned host without P2P, GPU mailbox on qualified P2P Qwen4-35B-A3B, probed at startup |
 | `--no-tp-p2p` | disable direct peer access at `--tp 2` (automatic driver-gated detection otherwise); ignored at `--tp 1`; see [Two GPUs](#two-gpus) | auto (P2P detected by driver) |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU; frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B), identical results ([serving guide](serving/options.md#two-gpus)) | off |
 | `--chat-template FILE` | use a local Jinja template | artifact template |
@@ -318,9 +318,10 @@ access, which keeps direct P2P off in a fresh process; CUDA peer mappings are co
 flag does not revoke mappings already enabled in that process. Changing between direct and
 pinned-host transports does not change the selected Qwen4 prefill payload: `--tp-ar-payload`
 (or the consulted `NINFER_TP_AR_PAYLOAD`) resolves it per Program at planning time; decode
-exchanges remain FP32. In CUDA Graph decode, a single request's all-reduces instead exchange through a small
-pinned host mailbox, one kernel per GPU, with identical results, with or without peer access;
-`--no-tp-mailbox` keeps them on the cross-device copies.
+exchanges remain FP32. In CUDA Graph decode, a single request's all-reduces instead exchange through a mailbox, one kernel
+per GPU, with identical results: pinned host memory without peer access, and a peer-VRAM inbox on
+qualified Qwen4-35B-A3B pairs with bidirectional P2P; `--no-tp-mailbox` keeps them on the
+cross-device copies.
 [`tools/tp2/mailbox_probe.cu`](../tools/README.md#standalone-tp2-mailbox-probe) checks the mailbox
 on a machine without loading a model.
 

@@ -30,7 +30,9 @@
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -280,7 +282,7 @@ void launch_two_devices(const ExecutionContext& ec, DecodeGraphExecutable& execu
 // captured once into a two-device graph and the executable is launched kReplays times, each with
 // fresh random inputs and no host step between launches other than the input upload. After the
 // first site both ranks hold bf16(a + b); every later site doubles it exactly, so the oracle is
-// 2^(sites-1) * (a + b) in FP64 with the one-ulp criterion.
+// 2^(sites-1) * (a + b) in FP64. Also check the exact RNE storage bits.
 //
 // Stale operands are made observable: a captured memset of kSkewBytes on rank 1 runs before the
 // first site, so rank 0 reaches every exchange long before rank 1 has republished. An exchange
@@ -365,16 +367,26 @@ int run_captured_case(const char* label, std::int32_t ne0, std::int32_t ne1, int
         retire_staging(ec);
 
         launch_two_devices(ec, executable);
+        if (mailbox && mailbox->hang_reported()) {
+            std::cerr << label << ": mailbox timeout\n";
+            return 1;
+        }
 
         const std::string replay_label = std::string(label) + " replay " + std::to_string(replay);
         set_device(ec, 0);
         const auto bits_0 = from_device<std::uint16_t>(buffer_0.data(), count);
+        std::vector<std::uint16_t> exact(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            exact[i] = f32_to_bf16(static_cast<float>(expected[i]));
+        }
+        failures += verify_exact((replay_label + " rounded sum").c_str(), bits_0, exact);
         failures += verify_pointwise((replay_label + " device 0").c_str(),
                                      from_device_bf16(buffer_0.data(), count), expected,
                                      allreduce_sum_bf16_criterion());
         set_device(ec, 1);
         failures += verify_exact((replay_label + " device 1 equals device 0").c_str(),
                                  from_device<std::uint16_t>(buffer_1.data(), count), bits_0);
+        if (failures) { return failures; }
     }
 
     // Back-to-back launches: every site doubles the exact power-of-two multiple of bf16(a + b).
@@ -581,9 +593,14 @@ int run_prefetch_identity_case(const char* label, std::int32_t ne0, std::int32_t
     const std::string base(label);
     const auto staged_bits =
         captured_bits((base + " staged").c_str(), ne0, ne1, a_bits, b_bits, ec, staged, failures);
+    const auto before              = mailbox.captured_exchanges();
     const std::int64_t wide_before = mailbox.wide_prefetch_launches();
     const auto prefetch_bits = captured_bits((base + " prefetch").c_str(), ne0, ne1, a_bits, b_bits,
                                              ec, pipelined, failures, hint);
+    if (mailbox.captured_exchanges() - before != 3 || mailbox.hang_reported()) {
+        std::cerr << label << ": expected three successful mailbox exchanges\n";
+        return 1;
+    }
     // Up to four ranges keep the four-range launch argument of the plain block (v0.14.1).
     const bool wide = mailbox.wide_prefetch_launches() > wide_before;
     if (wide != (hint_ranges > 4)) {
@@ -663,10 +680,15 @@ std::array<std::vector<std::uint16_t>, 2> mixed_width_bits(const ExecutionContex
     return out;
 }
 
-int run_mixed_width_case(const ExecutionContext& ec, const ops::PeerEvents& staged) {
+int run_mixed_width_case(const ExecutionContext& ec, const ops::PeerEvents& staged,
+                         ops::MailboxStorage storage) {
     int failures = 0;
     ops::PeerMailbox mailbox(ec, 5120 * 8 * sizeof(std::uint16_t), 2,
-                             5120 * 32 * sizeof(std::uint16_t));
+                             5120 * 32 * sizeof(std::uint16_t), storage);
+    if (mailbox.storage() != storage) {
+        std::cerr << "mixed widths: incorrect mailbox storage\n";
+        return 1;
+    }
     ops::PeerEvents events(ec);
     events.attach_mailbox(&mailbox);
     std::size_t mailbox_nodes   = 0;
@@ -797,13 +819,18 @@ int run_peer_send_case(const char* label, const std::vector<std::size_t>& words,
 
 // A peer that never arrives: only rank 0 enqueues its half. The poller must give up, report the
 // hang and return before a display watchdog (about 2 s on Windows WDDM) would reset the device.
-int run_mailbox_hang_case(const ExecutionContext& ec) {
+int run_mailbox_hang_case(const ExecutionContext& ec, ops::MailboxStorage storage) {
     constexpr std::size_t kBytes      = 256;
     constexpr double kWatchdogSeconds = 2.0;
-    ops::PeerMailbox lonely(ec, kBytes);
+    ops::PeerMailbox lonely(ec, kBytes, 2, 0, storage);
+    if (lonely.storage() != storage || lonely.hang_reported()) {
+        std::cerr << "mailbox hang: incorrect initial storage or fault state\n";
+        return 1;
+    }
     set_device(ec, 0);
     GuardedDeviceBuffer buffer_0(kBytes);
-    buffer_0.fill(0);
+    const std::vector<std::uint16_t> input(kBytes / 2, f32_to_bf16(3.0F));
+    buffer_0.copy_from_host(input.data(), kBytes);
     cuda_check(cudaDeviceSynchronize(), "mailbox hang setup");
     const int slot   = lonely.take_capture_slot();
     const auto start = std::chrono::steady_clock::now();
@@ -815,10 +842,133 @@ int run_mailbox_hang_case(const ExecutionContext& ec) {
     int failures = 0;
     if (!lonely.hang_reported()) {
         std::cerr << "mailbox hang: a missing peer was not reported\n";
+        return 1;
+    }
+    set_device(ec, 0);
+    failures += verify_exact("timeout skips combine",
+                             from_device<std::uint16_t>(buffer_0.data(), input.size()), input);
+    if (!lonely.hang_reported()) {
+        std::cerr << "mailbox hang: fault cleared after inspection\n";
         ++failures;
     }
     if (seconds > kWatchdogSeconds) {
         std::cerr << "mailbox hang: the poller gave up after " << seconds
+                  << " s, past the display watchdog\n";
+        ++failures;
+    }
+    return failures;
+}
+
+// One constructor rejection: the body must throw exactly E.
+template <class E, class F>
+int expect_ctor_throw(const char* what, F&& body) {
+    try {
+        body();
+    } catch (const E&) { return 0; } catch (const std::exception& e) {
+        std::cerr << "mailbox ctor " << what << ": wrong exception " << e.what() << '\n';
+        return 1;
+    }
+    std::cerr << "mailbox ctor " << what << ": accepted\n";
+    return 1;
+}
+
+// Constructor rejections that need no allocation: the Engine's failed peer enablement gates
+// Device storage outright (before any capability probe), a slot wider than the kernel's int
+// vector count, and a slot set whose two inboxes would overflow size_t.
+int run_mailbox_ctor_rejections(const ExecutionContext& ec) {
+    int failures = 0;
+    // ExecutionContext is move-only, so the rejected enablement gets its own two-device context.
+    ExecutionContext gated({ec.dev[0]->device, ec.dev[1]->device});
+    gated.peer_access = false;
+    failures += expect_ctor_throw<std::runtime_error>("peer access off", [&] {
+        ops::PeerMailbox mailbox(gated, 256, 2, 0, ops::MailboxStorage::Device);
+    });
+    // 32 GiB exceeds int_max * 16, the widest slot the exchange kernel's int vector count takes.
+    failures += expect_ctor_throw<std::invalid_argument>("slot exceeds kernel vector count", [&] {
+        ops::PeerMailbox mailbox(ec, std::size_t{32} << 30, 2, 0, ops::MailboxStorage::Host);
+    });
+    // The overflow guard trips only once slot_cost passes SIZE_MAX / (2 * INT_MAX), which needs a
+    // multi-GiB slot at the int slot-count limit; the guard throws before any allocation.
+    failures += expect_ctor_throw<std::invalid_argument>("slot set too large", [&] {
+        ops::PeerMailbox mailbox(ec, std::size_t{8} << 30, std::numeric_limits<int>::max(), 0,
+                                 ops::MailboxStorage::Host);
+    });
+    return failures;
+}
+
+// The hang fast path (kPeerHangProbe): with the sticky hang word already set, a further exchange
+// gives up after one probe interval instead of the full spin limit, and the word stays set.
+int run_mailbox_hang_fast_path(const ExecutionContext& ec) {
+    constexpr std::size_t kBytes  = 256;
+    constexpr double kFastSeconds = 0.5;
+    ops::PeerMailbox lonely(ec, kBytes, 2, 0, ops::MailboxStorage::Host);
+    if (lonely.hang_reported()) {
+        std::cerr << "hang fast path: a fresh mailbox already reports a hang\n";
+        return 1;
+    }
+    lonely.report_hang();
+    set_device(ec, 0);
+    GuardedDeviceBuffer buffer_0(kBytes);
+    const std::vector<std::uint16_t> input(kBytes / 2, f32_to_bf16(3.0F));
+    buffer_0.copy_from_host(input.data(), kBytes);
+    cuda_check(cudaDeviceSynchronize(), "hang fast path setup");
+    const int slot   = lonely.take_capture_slot();
+    const auto start = std::chrono::steady_clock::now();
+    lonely.enqueue_exchange_sum(0, slot, buffer_0.data(), kBytes, ec.dev[0]->stream);
+    cuda_check(cudaStreamSynchronize(ec.dev[0]->stream), "hang fast path exchange");
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::cout << "mailbox hang fast path gave up after " << seconds << " s\n";
+    int failures = 0;
+    if (!lonely.hang_reported()) {
+        std::cerr << "hang fast path: the sticky hang word was cleared\n";
+        ++failures;
+    }
+    set_device(ec, 0);
+    failures += verify_exact("hang fast path skips combine",
+                             from_device<std::uint16_t>(buffer_0.data(), input.size()), input);
+    if (seconds > kFastSeconds) {
+        std::cerr << "hang fast path: the poller spun " << seconds
+                  << " s, not the early give-up of an already-reported hang\n";
+        ++failures;
+    }
+    return failures;
+}
+
+// A missing peer on a WIDE slot: the payload exceeds the ordinary slot and takes the wide set,
+// whose poller must report the hang on the shared word and skip its combine too.
+int run_mailbox_wide_hang_case(const ExecutionContext& ec) {
+    constexpr std::size_t kSlotBytes  = 256;
+    constexpr std::size_t kWideBytes  = 4096;
+    constexpr std::size_t kBytes      = 2048; // above the ordinary slot, within the wide one
+    constexpr double kWatchdogSeconds = 2.0;
+    ops::PeerMailbox lonely(ec, kSlotBytes, 2, kWideBytes, ops::MailboxStorage::Host);
+    if (lonely.hang_reported() || lonely.wide_slot_bytes() != kWideBytes) {
+        std::cerr << "wide hang: incorrect initial fault state or wide slot\n";
+        return 1;
+    }
+    set_device(ec, 0);
+    GuardedDeviceBuffer buffer_0(kBytes);
+    const std::vector<std::uint16_t> input(kBytes / 2, f32_to_bf16(3.0F));
+    buffer_0.copy_from_host(input.data(), kBytes);
+    cuda_check(cudaDeviceSynchronize(), "wide hang setup");
+    const int slot   = lonely.take_capture_slot(kBytes);
+    const auto start = std::chrono::steady_clock::now();
+    lonely.enqueue_exchange_sum(0, slot, buffer_0.data(), kBytes, ec.dev[0]->stream);
+    cuda_check(cudaStreamSynchronize(ec.dev[0]->stream), "wide hang exchange");
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::cout << "wide-slot mailbox hang reported after " << seconds << " s\n";
+    int failures = 0;
+    if (!lonely.hang_reported()) {
+        std::cerr << "wide hang: a missing peer was not reported\n";
+        return 1;
+    }
+    set_device(ec, 0);
+    failures += verify_exact("wide timeout skips combine",
+                             from_device<std::uint16_t>(buffer_0.data(), input.size()), input);
+    if (seconds > kWatchdogSeconds) {
+        std::cerr << "wide hang: the poller gave up after " << seconds
                   << " s, past the display watchdog\n";
         ++failures;
     }
@@ -966,7 +1116,12 @@ int main() {
         run_transport_identity_case("identity [5120,32]", 5120, 32, 409u, ec, events, batch_events);
     failures +=
         run_transport_identity_case("identity [5120,24]", 5120, 24, 411u, ec, events, batch_events);
-    failures += run_mixed_width_case(ec, events);
+    failures += run_mixed_width_case(ec, events, ops::MailboxStorage::Host);
+    failures += run_mailbox_hang_case(ec, ops::MailboxStorage::Host);
+    failures += run_mailbox_ctor_rejections(ec);
+    failures += run_mailbox_hang_fast_path(ec);
+    failures += run_mailbox_wide_hang_case(ec);
+    if (failures) { return 1; }
 
     for (const auto& [name, words] :
          std::initializer_list<std::pair<const char*, std::vector<std::size_t>>>{
@@ -985,9 +1140,42 @@ int main() {
                                        mailbox_events, false);
     }
 
-    failures += run_mailbox_hang_case(ec);
     failures += run_message_hang_case("message hang, late receiver", ec, true);
     failures += run_message_hang_case("message hang, no sender", ec, false);
+    if (failures) { return 1; }
+
+    if (peer_access) {
+        constexpr auto storage = ops::MailboxStorage::Device;
+        std::cout << "BF16: device mailbox, timeout and recapture\n";
+        // The failed executable and its mailbox are gone. Recapture on the same streams.
+        if (run_mailbox_hang_case(ec, storage) ||
+            run_captured_case("copies after timeout", 2048, 3, 3, false, ec, events, nullptr)) {
+            return 1;
+        }
+        ops::PeerMailbox device(ec, 24576, 2, 49152, storage);
+        if (device.storage() != storage || device.hang_reported()) {
+            std::cerr << "expected a fresh device mailbox\n";
+            return 1;
+        }
+        ops::PeerEvents gpu(ec);
+        gpu.attach_mailbox(&device);
+        {
+            const ops::PeerEvents::StagedScope opt_out(gpu);
+            if (run_captured_case("opt-out", 2048, 3, 3, false, ec, gpu, &device)) { return 1; }
+        }
+        if (run_captured_case("GPU BF16 verify", 2048, 3, 5, true, ec, gpu, &device) ||
+            run_captured_case("GPU BF16 partial warp", 520, 1, 3, true, ec, gpu, &device) ||
+            run_captured_case("GPU BF16 odd tail", 2049, 1, 3, false, ec, gpu, &device) ||
+            run_prefetch_identity_case("GPU prefetch", 2048, 3, 429u, ec, events, gpu, device) ||
+            run_prefetch_identity_case("GPU wide hint", 2048, 6, 431u, ec, events, gpu, device,
+                                       8) ||
+            run_mixed_width_case(ec, events, storage)) {
+            return 1;
+        }
+        std::cout << "OK BF16 device mailbox\n";
+    } else {
+        std::cout << "SKIP: BF16 device mailbox requires bidirectional peer access\n";
+    }
 
     failures += run_microbenchmark(ec, events);
     run_captured_microbenchmark("staged", ec, events);

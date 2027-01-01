@@ -120,21 +120,24 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
         gl::detail::make_program_execution(parameters, peer.get(), eager_layout, execution);
     if (tp == 2) {
         const std::string expected_eager =
-            execution.peer_access ? "direct peer copies" : "pinned host exchange";
-        const std::string expected_prefill =
-            execution.peer_access ? "direct peer lanes + slices" : "pinned host lanes + slices";
+            execution.peer_access.value_or(false) ? "direct peer copies" : "pinned host exchange";
+        const std::string expected_prefill       = execution.peer_access.value_or(false)
+                                                       ? "direct peer lanes + slices"
+                                                       : "pinned host lanes + slices";
         const gl::TpTransportStatus graph_status = graph->tp_transport();
         const gl::TpTransportStatus eager_status = eager->tp_transport();
-        if (graph_status.transport != "mailbox" || graph_status.eager_transport != expected_eager ||
+        if (graph_status.transport != "mailbox" || graph_status.storage != "host" ||
+            graph_status.eager_transport != expected_eager ||
             graph_status.prefill_overlap != expected_prefill ||
-            eager_status.transport != expected_eager ||
+            eager_status.transport != expected_eager || !eager_status.storage.empty() ||
             eager_status.prefill_overlap != expected_prefill) {
             std::cerr << "FAIL: transport status does not match peer_access="
-                      << execution.peer_access << ": graph transport='" << graph_status.transport
+                      << execution.peer_access.value_or(false) << ": graph transport='"
+                      << graph_status.transport << "' storage='" << graph_status.storage
                       << "' eager='" << graph_status.eager_transport << "' prefill='"
                       << graph_status.prefill_overlap << "', eager transport='"
-                      << eager_status.transport << "' prefill='" << eager_status.prefill_overlap
-                      << "'\n";
+                      << eager_status.transport << "' storage='" << eager_status.storage
+                      << "' prefill='" << eager_status.prefill_overlap << "'\n";
             return 1;
         }
     }

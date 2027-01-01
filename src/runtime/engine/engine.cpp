@@ -26,9 +26,8 @@ namespace {
 ExecutionContext initialize_execution(const EngineOptions& options) {
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
     ExecutionContext execution(options.devices);
-    if (execution.tp == 2 && options.allow_peer_access.value_or(true)) {
-        execution.peer_access = ops::enable_peer_access(execution);
-    }
+    execution.peer_access = execution.tp == 2 && options.allow_peer_access.value_or(true) &&
+                            ops::enable_peer_access(execution);
     phase.complete();
     return execution;
 }
@@ -138,6 +137,7 @@ public:
         : options(runtime::normalize_engine_options(std::move(engine_options))),
           execution(initialize_execution(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        execution.tp_mailbox_requested          = options.tp_mailbox;
         const models::ModelFamily& model_family = models::family_of(options.artifact_path);
         if (!options.lora.path.empty() && !model_family.lora) {
             // An artifact that does not open is reported as that, not as a model without LoRA.
@@ -149,7 +149,7 @@ public:
         load.cuda_sync_mode = execution.primary().sync_mode();
         sampling_defaults   = family->sampling_defaults();
 
-        load.peer_access          = execution.peer_access;
+        load.peer_access          = execution.peer_access.value_or(false);
         load.peer_access_disabled = execution.tp == 2 && options.allow_peer_access.has_value() &&
                                     !*options.allow_peer_access;
     }
@@ -334,7 +334,9 @@ const EngineOptions& Engine::options() const {
 
 LoadSummary Engine::load_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->load;
+    LoadSummary summary = impl_->load;
+    impl_->family->refresh_load_summary(summary);
+    return summary;
 }
 
 MemorySummary Engine::memory_summary() const {

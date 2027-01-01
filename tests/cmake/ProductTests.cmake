@@ -106,12 +106,15 @@ set_tests_properties(ninfer_serve_unload_real_test PROPERTIES SKIP_RETURN_CODE 7
 # Real artifact, two devices: a captured exchange that times out while serving fails only its
 # request; the transport steps down and the server keeps serving with the same tokens, and a
 # step-down that fails fails the Engine without telling the request it keeps serving. Link-time
-# wrappers around PeerMailbox::hang_reported() and Program::recover_peer_transport(), no production
-# hooks.
+# wrappers inject the hang, a failed step-down, a handled P2P-attribute diagnostic status and a
+# failed setup synchronization after a Device mailbox setup failure; no production hooks.
 ninfer_add_test(ninfer_serve_tp_transport_recovery_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_tp_transport_recovery_real.cpp"
   LIBRARIES ninfer_serve ninfer_product_logging CUDA::cudart
   WRAP _ZNK6ninfer3ops11PeerMailbox13hang_reportedEv
-       _ZN6ninfer6models7context7Program22recover_peer_transportB5cxx11Ev)
+       _ZN6ninfer6models7context7Program22recover_peer_transportB5cxx11Ev
+       _ZN6ninfer3ops11PeerMailbox14reserve_gatherEm
+       cudaDeviceGetP2PAttribute
+       cudaDeviceSynchronize)
 set_tests_properties(ninfer_serve_tp_transport_recovery_real_test PROPERTIES SKIP_RETURN_CODE 77)
 

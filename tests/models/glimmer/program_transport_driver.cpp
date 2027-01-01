@@ -120,7 +120,7 @@ void write_dump(const std::filesystem::path& path, const Options& options, const
 
 std::string status_text(const gl::TpTransportStatus& status) {
     return "eager='" + status.eager_transport + "' prefill='" + status.prefill_overlap +
-           "' transport='" + status.transport + "'";
+           "' transport='" + status.transport + "' storage='" + status.storage + "'";
 }
 
 void require(bool condition, const std::string& message) {
@@ -174,7 +174,7 @@ int run(const Options& options) {
     if (options.require_p2p) {
         const int skip = ninfer::test::require_direct_peer_access(execution);
         if (skip != 0) { return skip; }
-        if (!execution.peer_access) {
+        if (!execution.peer_access.value_or(false)) {
             throw std::logic_error("direct peer access was not published on the execution");
         }
     } else {
@@ -217,15 +217,17 @@ int run(const Options& options) {
         options.require_p2p ? "direct peer copies" : "pinned host exchange";
     const std::string expected_prefill =
         options.require_p2p ? "direct peer lanes + slices" : "pinned host lanes + slices";
-    if (execution.peer_access != options.require_p2p || status.eager_transport != expected_eager ||
-        status.prefill_overlap != expected_prefill || status.transport != expected_eager) {
+    if (execution.peer_access.value_or(false) != options.require_p2p ||
+        status.eager_transport != expected_eager || status.prefill_overlap != expected_prefill ||
+        status.transport != expected_eager || !status.storage.empty()) {
         std::cerr << "FAIL: requested " << (options.require_p2p ? "direct" : "host")
-                  << " arm, got peer_access=" << execution.peer_access << " " << status_text(status)
-                  << '\n';
+                  << " arm, got peer_access=" << execution.peer_access.value_or(false) << " "
+                  << status_text(status) << '\n';
         return 1;
     }
     std::cout << "transport arm=" << (options.require_p2p ? "require-p2p" : "no-tp-p2p")
-              << " peer_access=" << execution.peer_access << " " << status_text(status) << '\n';
+              << " peer_access=" << execution.peer_access.value_or(false) << " "
+              << status_text(status) << '\n';
 
     ResolvedSamplingParameters greedy;
     greedy.temperature = 0.0F;

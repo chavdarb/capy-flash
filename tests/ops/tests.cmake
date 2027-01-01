@@ -100,6 +100,21 @@ ninfer_add_op_test(ninfer_peer_lanes_startup_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_lanes_startup.cpp"
   LIBRARIES ninfer_ops
   WRAP cudaStreamCreateWithFlags cudaStreamDestroy cudaEventCreateWithFlags cudaEventDestroy)
+# enable_peer_access selection and #41 rollback under injected peer-access failures (two devices,
+# no P2P hardware needed). Link-time wrappers, no production hooks.
+ninfer_add_op_test(ninfer_peer_enable_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_enable.cpp"
+  LIBRARIES ninfer_ops
+  WRAP cudaDeviceCanAccessPeer cudaDeviceEnablePeerAccess cudaDeviceDisablePeerAccess)
+set_tests_properties(ninfer_peer_enable_test PROPERTIES SKIP_RETURN_CODE 77)
+# PeerMailbox ctor cleanup under an injected cudaMalloc failure and the device-mapping check under
+# a fabricated cudaPointerGetAttributes result (two devices; device cases need P2P). Link-time
+# wrappers, no production hooks.
+ninfer_add_op_test(ninfer_peer_mailbox_alloc_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_mailbox_alloc.cpp"
+  LIBRARIES ninfer_ops
+  WRAP cudaMalloc cudaFree cudaPointerGetAttributes)
+set_tests_properties(ninfer_peer_mailbox_alloc_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # Host only; compares the NVFP4 route inventory with tests/ops/nvfp4_routes.txt.
 ninfer_add_op_test(ninfer_decode_policy_routes_test
@@ -385,6 +400,11 @@ ninfer_op_oracle_options(ninfer_host_gguf_isa_test)
 ninfer_add_op_test(ninfer_yarn_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_yarn.cpp"
   LIBRARIES ninfer_ops)
+
+# The mailbox poller's wrap-safe epoch compare (ops/kernel/peer_epoch.h), host only (header-only,
+# no CUDA).
+ninfer_add_op_test(ninfer_peer_epoch_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_peer_epoch.cpp")
 
 # Metadata qualification uses the production collective without loading expert weights.
 ninfer_add_op_test(ninfer_moe_grouped_scan_test

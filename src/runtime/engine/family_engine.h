@@ -154,6 +154,8 @@ public:
 protected:
     [[nodiscard]] Instance& instance() noexcept { return *active_; }
 
+    [[nodiscard]] const Instance& instance() const noexcept { return *active_; }
+
 private:
     class Prompt final : public FamilyPrompt {
     public:
